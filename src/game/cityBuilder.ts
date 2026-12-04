@@ -1,5 +1,20 @@
-import * as THREE from 'three';
-import type { ProceduralTextureSet } from './textures';
+import {
+  Color3,
+  Matrix,
+  Mesh,
+  MeshBuilder,
+  PBRMaterial,
+  Quaternion,
+  type Scene,
+  type ShadowGenerator,
+  StandardMaterial,
+  TransformNode,
+  Vector2,
+  Vector3,
+  VertexBuffer,
+} from '@babylonjs/core';
+import { hexToColor3 } from './meshes';
+import type { BabylonTextureSet } from './textures';
 import {
   CITY_BUILDINGS,
   ISLAND_MAX_X,
@@ -15,527 +30,754 @@ import {
 } from './worldData';
 
 export interface BuiltCityRefs {
-  waterMesh: THREE.Mesh;
-  yachts: Array<{ group: THREE.Group; baseY: number; phase: number }>;
-  starterBeacons: THREE.Mesh[];
-  activeBeaconMesh: THREE.Mesh;
-  activeBeaconRing: THREE.Mesh;
+  waterMesh: Mesh;
+  yachts: Array<{ node: TransformNode; baseY: number; phase: number }>;
+  starterBeacons: Mesh[];
+  activeBeaconMesh: Mesh;
+  activeBeaconRing: Mesh;
 }
 
 /**
- * Helper: rounded rectangle 2D Shape for Streamline Moderne Art Deco buildings,
- * curved wrap-around balconies, and chamfered skyscrapers (no plain boxy bricks!).
+ * Generates a closed 2D rounded-rectangle perimeter for Streamline Moderne Art Deco hotels.
  */
-function makeRoundedRectShape(w: number, d: number, r: number): THREE.Shape {
+function makeRoundedRectPerimeter(w: number, d: number, r: number, cornerSegs = 4): Vector2[] {
   const hw = w / 2;
   const hd = d / 2;
-  const cr = Math.min(r, hw * 0.45, hd * 0.45);
-  const s = new THREE.Shape();
-  s.moveTo(-hw + cr, -hd);
-  s.lineTo(hw - cr, -hd);
-  s.quadraticCurveTo(hw, -hd, hw, -hd + cr);
-  s.lineTo(hw, hd - cr);
-  s.quadraticCurveTo(hw, hd, hw - cr, hd);
-  s.lineTo(-hw + cr, hd);
-  s.quadraticCurveTo(-hw, hd, -hw, hd - cr);
-  s.lineTo(-hw, -hd + cr);
-  s.quadraticCurveTo(-hw, -hd, -hw + cr, -hd);
-  return s;
-}
+  const cr = Math.min(r, hw * 0.44, hd * 0.44);
+  const pts: Vector2[] = [];
 
-function makeOctagonShape(w: number, d: number, cut: number): THREE.Shape {
-  const hw = w / 2;
-  const hd = d / 2;
-  const c = Math.min(cut, hw * 0.35, hd * 0.35);
-  const s = new THREE.Shape();
-  s.moveTo(-hw + c, -hd);
-  s.lineTo(hw - c, -hd);
-  s.lineTo(hw, -hd + c);
-  s.lineTo(hw, hd - c);
-  s.lineTo(hw - c, hd);
-  s.lineTo(-hw + c, hd);
-  s.lineTo(-hw, hd - c);
-  s.lineTo(-hw, -hd + c);
-  s.closePath();
-  return s;
-}
+  const corners: Array<{ cx: number; cz: number; a0: number; a1: number }> = [
+    { cx: hw - cr, cz: hd - cr, a0: 0, a1: Math.PI / 2 },
+    { cx: -hw + cr, cz: hd - cr, a0: Math.PI / 2, a1: Math.PI },
+    { cx: -hw + cr, cz: -hd + cr, a0: Math.PI, a1: Math.PI * 1.5 },
+    { cx: hw - cr, cz: -hd + cr, a0: Math.PI * 1.5, a1: Math.PI * 2 },
+  ];
 
-/**
- * ExtrudeGeometry writes UVs in world meters; scaling them maps procedural facade
- * textures cleanly onto curved/chamfered building walls at realistic floor heights.
- */
-function scaleExtrudeUVs(geo: THREE.ExtrudeGeometry, scaleU: number, scaleV: number): void {
-  const uv = geo.attributes.uv;
-  if (!uv) return;
-  for (let i = 0; i < uv.count; i++) {
-    uv.setXY(i, uv.getX(i) * scaleU, uv.getY(i) * scaleV);
+  for (const c of corners) {
+    for (let i = 0; i <= cornerSegs; i++) {
+      const a = c.a0 + (c.a1 - c.a0) * (i / cornerSegs);
+      pts.push(new Vector2(c.cx + Math.cos(a) * cr, c.cz + Math.sin(a) * cr));
+    }
   }
-  uv.needsUpdate = true;
+  pts.push(pts[0].clone());
+  return pts;
 }
 
 /**
- * Builds the entire sculpted Solara Vice coastal world:
- * - Curved Streamline Moderne Art Deco hotels with rounded corners & wrap-around balconies
- * - Chamfered stepped Downtown skyscrapers with rooftop crowns & helipads
- * - Sweeping TubeGeometry curved-trunk coconut palms with 8 arched fronds + coconuts
- * - Pointed-bow Marina yachts with flybridge & radar arches
- * - Sculpted curved Pay & Spray arch, coastal boardwalk, and stunt ramps
+ * Generates a closed chamfered-octagon perimeter for luxury Downtown glass skyscrapers.
+ */
+function makeOctagonPerimeter(w: number, d: number, cut: number): Vector2[] {
+  const hw = w / 2;
+  const hd = d / 2;
+  const c = Math.min(cut, hw * 0.36, hd * 0.36);
+  const pts = [
+    new Vector2(hw - c, -hd),
+    new Vector2(hw, -hd + c),
+    new Vector2(hw, hd - c),
+    new Vector2(hw - c, hd),
+    new Vector2(-hw + c, hd),
+    new Vector2(-hw, hd - c),
+    new Vector2(-hw, -hd + c),
+    new Vector2(-hw + c, -hd),
+  ];
+  pts.push(pts[0].clone());
+  return pts;
+}
+
+/**
+ * Builds a vertical architectural tower/hotel wall shell with exact world-meter
+ * perimeter UVs so photographic architectural facades wrap around rounded corners
+ * and chamfered skyscraper facets with zero distortion!
+ */
+function buildArchitecturalWallShell(
+  name: string,
+  ring: Vector2[],
+  baseY: number,
+  height: number,
+  tileMetersU: number,
+  tileMetersV: number,
+  material: PBRMaterial,
+  scene: Scene,
+): Mesh {
+  const bottomRow = ring.map((p) => new Vector3(p.x, baseY, p.y));
+  const topRow = ring.map((p) => new Vector3(p.x, baseY + height, p.y));
+  const wall = MeshBuilder.CreateRibbon(
+    name,
+    {
+      pathArray: [bottomRow, topRow],
+      closeArray: false,
+      closePath: false,
+      sideOrientation: Mesh.FRONTSIDE,
+    },
+    scene,
+  );
+  material.backFaceCulling = false;
+
+  // Assign crisp upright world-meter architectural UVs matching exact vertex count (2 * ring.length)
+  const cumLen: number[] = [0];
+  for (let i = 1; i < ring.length; i++) {
+    cumLen.push(cumLen[i - 1] + Vector2.Distance(ring[i - 1], ring[i]));
+  }
+  const uvs: number[] = [];
+  for (let row = 0; row < 2; row++) {
+    const v = row === 0 ? 0 : height / tileMetersV;
+    for (let i = 0; i < ring.length; i++) {
+      uvs.push(cumLen[i] / tileMetersU, v);
+    }
+  }
+  wall.setVerticesData(VertexBuffer.UVKind, uvs, false);
+  wall.createNormals(true);
+  wall.material = material;
+  return wall;
+}
+
+/**
+ * Builds a flat architectural roof / cornice slab matching a closed 2D perimeter.
+ */
+function buildRoofSlab(
+  name: string,
+  ring: Vector2[],
+  y: number,
+  thickness: number,
+  material: PBRMaterial,
+  scene: Scene,
+): Mesh {
+  const centerTop = new Vector3(0, y + thickness, 0);
+  const topRim = ring.map((p) => new Vector3(p.x, y + thickness, p.y));
+  const botRim = ring.map((p) => new Vector3(p.x, y, p.y));
+  const centerRow = ring.map(() => centerTop.clone());
+
+  const slab = MeshBuilder.CreateRibbon(
+    name,
+    {
+      pathArray: [botRim, topRim, centerRow],
+      closeArray: false,
+      closePath: false,
+      sideOrientation: Mesh.DOUBLESIDE,
+    },
+    scene,
+  );
+  slab.createNormals(true);
+  slab.material = material;
+  return slab;
+}
+
+/**
+ * Builds the entire photorealistic Solara Vice coastal world in pure Babylon.js:
+ * - Photorealistic 360 golden-hour sunset sky dome
+ * - Shimmering PBR ocean with animated wave normal map reflecting the real sunset sky
+ * - Real travertine stone sidewalks, wind-rippled golden beach sand, and aggregate asphalt boulevards
+ * - Rounded Streamline Moderne Art Deco hotels & chamfered glass curtain-wall skyscrapers
+ * - Organic curved-trunk coconut palms with fibrous bark, coconuts, and glossy arched fronds
+ * - Luxury pointed-bow coastal yachts with teak decks, stainless bow rails & radar arches
  */
 export function buildSculptedCoastalCity(
-  scene: THREE.Scene,
-  textures: ProceduralTextureSet,
-  castShadow: boolean,
+  scene: Scene,
+  textures: BabylonTextureSet,
+  shadowGen: ShadowGenerator | null,
 ): BuiltCityRefs {
-  const _v3A = new THREE.Vector3();
-  const _mat4 = new THREE.Matrix4();
-  const _quat = new THREE.Quaternion();
-  const _scale = new THREE.Vector3();
+  const addShadow = (m: Mesh) => {
+    if (shadowGen) shadowGen.addShadowCaster(m, false);
+    m.receiveShadows = true;
+  };
 
-  // 1. Shimmering Coastal Ocean Plane extending smoothly to horizon fog
-  const waterGeo = new THREE.PlaneGeometry(780, 780);
-  waterGeo.rotateX(-Math.PI / 2);
-  const waterMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: textures.waterMap,
-    roughness: 0.22,
-    metalness: 0.24,
-  });
-  const waterMesh = new THREE.Mesh(waterGeo, waterMat);
-  waterMesh.position.y = -0.75;
-  scene.add(waterMesh);
+  // 1. Photorealistic Golden-Hour Sunset Sky Dome
+  const skyDome = MeshBuilder.CreateSphere(
+    'skyDome',
+    { diameter: 740, segments: 28, sideOrientation: Mesh.BACKSIDE },
+    scene,
+  );
+  const skyMat = new StandardMaterial('skyDomeMat', scene);
+  skyMat.emissiveTexture = textures.skyPanorama;
+  skyMat.disableLighting = true;
+  skyMat.fogEnabled = false;
+  skyDome.material = skyMat;
+  skyDome.isPickable = false;
 
-  // 2. Main City Island Slab with rounded shoreline seawall
+  // 2. Shimmering PBR Coastal Ocean Plane reflecting real sunset IBL sky
+  const waterMesh = MeshBuilder.CreateGround('ocean', { width: 820, height: 820 }, scene);
+  waterMesh.position.y = -0.78;
+  const waterMat = new PBRMaterial('oceanMat', scene);
+  waterMat.albedoColor = new Color3(0.05, 0.27, 0.38);
+  waterMat.metallic = 0.28;
+  waterMat.roughness = 0.14;
+  waterMat.bumpTexture = textures.waterNormal;
+  waterMat.bumpTexture.level = 0.85;
+  waterMesh.material = waterMat;
+
+  // 3. Main City Island Slab with Real Travertine Coastal Sidewalk Pavers
   const islandW = ISLAND_MAX_X - ISLAND_MIN_X - 20;
   const islandD = ISLAND_MAX_Z - ISLAND_MIN_Z;
-  const landGeo = new THREE.BoxGeometry(islandW, 1.4, islandD);
-  const landMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: textures.sidewalkMap,
-    roughness: 0.84,
-    metalness: 0.05,
-  });
-  const landMesh = new THREE.Mesh(landGeo, landMat);
+  const landMesh = MeshBuilder.CreateBox(
+    'islandBase',
+    { width: islandW, height: 1.4, depth: islandD },
+    scene,
+  );
   landMesh.position.set(ISLAND_MIN_X + islandW / 2, -0.7, 0);
-  landMesh.receiveShadow = true;
-  scene.add(landMesh);
+  const landMat = new PBRMaterial('travertineMat', scene);
+  landMat.albedoTexture = textures.travertinePaving;
+  landMat.metallic = 0.04;
+  landMat.roughness = 0.78;
+  landMesh.material = landMat;
+  landMesh.receiveShadows = true;
 
-  // 3. Gently Sloped Vice Beach Golden Sand Strip
-  const beachGeo = new THREE.BoxGeometry(30, 1.0, islandD + 4);
-  const beachMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: textures.sandMap,
-    roughness: 0.92,
-    metalness: 0.02,
-  });
-  const beachMesh = new THREE.Mesh(beachGeo, beachMat);
-  beachMesh.position.set(85, -0.68, 0);
+  // 4. Gently Sloped Vice Beach Golden Sand Strip (photorealistic wind-rippled sand!)
+  const beachMesh = MeshBuilder.CreateGround(
+    'viceBeach',
+    { width: 32, height: islandD + 4 },
+    scene,
+  );
+  beachMesh.position.set(86, -0.18, 0);
   beachMesh.rotation.z = -0.022;
-  beachMesh.receiveShadow = true;
-  scene.add(beachMesh);
+  const beachMat = new PBRMaterial('sandMat', scene);
+  beachMat.albedoTexture = textures.beachSand;
+  beachMat.metallic = 0.02;
+  beachMat.roughness = 0.9;
+  beachMesh.material = beachMat;
+  beachMesh.receiveShadows = true;
 
-  // 4. Drivable Asphalt Avenues (offset +0.04 on Y to avoid Z-fighting)
-  const roadMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: textures.asphaltMap,
-    bumpMap: textures.asphaltBump,
-    bumpScale: 0.06,
-    roughness: 0.78,
-    metalness: 0.06,
-  });
-
+  // 5. Real Weathered Asphalt Boulevards with Crisp Painted Lane Markings
   const roadLen = 130;
+  const nsRoadMat = new PBRMaterial('nsRoadMat', scene);
+  const nsTex = textures.roadAlbedo;
+  nsTex.vScale = 9;
+  nsRoadMat.albedoTexture = nsTex;
+  nsRoadMat.bumpTexture = textures.roadBump;
+  nsRoadMat.bumpTexture.level = 0.32;
+  nsRoadMat.metallic = 0.06;
+  nsRoadMat.roughness = 0.76;
+
   for (const rx of ROAD_X_CENTERS) {
-    const matClone = roadMat.clone();
-    const mapClone = textures.asphaltMap.clone();
-    mapClone.needsUpdate = true;
-    mapClone.repeat.set(1, 9);
-    matClone.map = mapClone;
-    const road = new THREE.Mesh(new THREE.PlaneGeometry(ROAD_WIDTH, roadLen), matClone);
-    road.rotation.x = -Math.PI / 2;
+    const road = MeshBuilder.CreateGround(
+      `roadX_${rx}`,
+      { width: ROAD_WIDTH, height: roadLen },
+      scene,
+    );
     road.position.set(rx, 0.04, 0);
-    road.receiveShadow = true;
-    scene.add(road);
+    road.material = nsRoadMat;
+    road.receiveShadows = true;
   }
 
   for (const rz of ROAD_Z_CENTERS) {
-    const matClone = roadMat.clone();
-    const mapClone = textures.asphaltMap.clone();
-    mapClone.needsUpdate = true;
-    mapClone.repeat.set(1, 9);
-    matClone.map = mapClone;
-    const road = new THREE.Mesh(new THREE.PlaneGeometry(ROAD_WIDTH, roadLen), matClone);
-    road.rotation.x = -Math.PI / 2;
-    road.rotation.z = Math.PI / 2;
+    const road = MeshBuilder.CreateGround(
+      `roadZ_${rz}`,
+      { width: ROAD_WIDTH, height: roadLen },
+      scene,
+    );
+    road.rotation.y = Math.PI / 2;
     road.position.set(0, 0.055, rz);
-    road.receiveShadow = true;
-    scene.add(road);
+    road.material = nsRoadMat;
+    road.receiveShadows = true;
   }
 
-  const junctionMat = new THREE.MeshStandardMaterial({
-    color: 0x262831,
-    roughness: 0.82,
-    metalness: 0.05,
-  });
+  // Real weathered asphalt intersection aprons
+  const junctionMat = new PBRMaterial('junctionMat', scene);
+  junctionMat.albedoTexture = textures.asphaltJunction;
+  junctionMat.albedoColor = new Color3(0.75, 0.76, 0.8);
+  junctionMat.bumpTexture = textures.roadBump;
+  junctionMat.bumpTexture.level = 0.3;
+  junctionMat.metallic = 0.05;
+  junctionMat.roughness = 0.8;
+
   for (const rx of ROAD_X_CENTERS) {
     for (const rz of ROAD_Z_CENTERS) {
-      const patch = new THREE.Mesh(
-        new THREE.PlaneGeometry(ROAD_WIDTH + 0.2, ROAD_WIDTH + 0.2),
-        junctionMat,
+      const patch = MeshBuilder.CreateGround(
+        `junc_${rx}_${rz}`,
+        { width: ROAD_WIDTH + 0.2, height: ROAD_WIDTH + 0.2 },
+        scene,
       );
-      patch.rotation.x = -Math.PI / 2;
-      patch.position.set(rx, 0.07, rz);
-      patch.receiveShadow = true;
-      scene.add(patch);
+      patch.position.set(rx, 0.072, rz);
+      patch.material = junctionMat;
+      patch.receiveShadows = true;
     }
   }
 
-  // 5. Sculpted Streamline Moderne Hotels, Chamfered Skyscrapers & Beach Pavilions
+  // 6. Photorealistic Streamline Moderne Art Deco Hotels, Chamfered Glass Skyscrapers & Lifeguard Pavilions
+  const sharedSkyscraperMat = new PBRMaterial('sharedGlassSkyscraper', scene);
+  sharedSkyscraperMat.albedoTexture = textures.glassSkyscraper;
+  sharedSkyscraperMat.albedoColor = Color3.White();
+  sharedSkyscraperMat.emissiveTexture = textures.glassSkyscraper;
+  sharedSkyscraperMat.emissiveColor = new Color3(0.36, 0.38, 0.42);
+  sharedSkyscraperMat.metallic = 0.38;
+  sharedSkyscraperMat.roughness = 0.16;
+  sharedSkyscraperMat.clearCoat.isEnabled = true;
+  sharedSkyscraperMat.clearCoat.intensity = 0.9;
+
+  const sharedRoofConcrete = new PBRMaterial('roofConcrete', scene);
+  sharedRoofConcrete.albedoColor = new Color3(0.84, 0.82, 0.79);
+  sharedRoofConcrete.metallic = 0.05;
+  sharedRoofConcrete.roughness = 0.84;
+
+  const sharedSteelMat = new PBRMaterial('spireSteel', scene);
+  sharedSteelMat.albedoColor = new Color3(0.86, 0.89, 0.92);
+  sharedSteelMat.metallic = 0.88;
+  sharedSteelMat.roughness = 0.2;
+
   for (const b of CITY_BUILDINGS) {
     const w = b.maxX - b.minX;
     const d = b.maxZ - b.minZ;
     const cx = (b.minX + b.maxX) / 2;
     const cz = (b.minZ + b.maxZ) / 2;
 
-    const group = new THREE.Group();
+    const group = new TransformNode(`bldg_${b.id}`, scene);
     group.position.set(cx, 0, cz);
 
-    const isGlass = b.style === 'skyscraper';
-    const mainMat = new THREE.MeshStandardMaterial({
-      color: isGlass ? 0xffffff : b.color,
-      map: isGlass ? textures.skyscraperFacadeMap : textures.artDecoFacadeMap,
-      roughness: isGlass ? 0.2 : 0.68,
-      metalness: isGlass ? 0.6 : 0.08,
-    });
-    const accentMat = new THREE.MeshStandardMaterial({
-      color: b.accentColor,
-      roughness: 0.36,
-      metalness: 0.28,
-    });
+    const accentMat = new PBRMaterial(`acc_${b.id}`, scene);
+    accentMat.albedoColor = hexToColor3(b.accentColor);
+    accentMat.metallic = 0.24;
+    accentMat.roughness = 0.36;
 
     if (b.style === 'lifeguard') {
-      // Sculpted Coastal Beach Lifeguard Pavilion with angled pilings, domed roof & life-ring
-      const woodMat = new THREE.MeshStandardMaterial({ color: 0x8d6346, roughness: 0.85 });
-      const pilingGeo = new THREE.CylinderGeometry(0.14, 0.18, 2.6, 8);
+      // Sculpted Coastal Wooden Beach Lifeguard Station with hip roof & red life-buoy
+      const woodMat = new PBRMaterial(`wood_${b.id}`, scene);
+      woodMat.albedoColor = new Color3(0.56, 0.4, 0.28);
+      woodMat.roughness = 0.82;
+
       for (const sx of [-1.25, 1.25]) {
         for (const sz of [-1.25, 1.25]) {
-          const piling = new THREE.Mesh(pilingGeo, woodMat);
+          const piling = MeshBuilder.CreateCylinder(
+            `pil_${b.id}_${sx}_${sz}`,
+            { diameterTop: 0.24, diameterBottom: 0.32, height: 2.6, tessellation: 10 },
+            scene,
+          );
           piling.position.set(sx, 1.25, sz);
           piling.rotation.z = sx > 0 ? 0.06 : -0.06;
-          group.add(piling);
+          piling.material = woodMat;
+          piling.parent = group;
         }
       }
-      const deckShape = makeRoundedRectShape(w, d, 0.4);
-      const deckGeo = new THREE.ExtrudeGeometry(deckShape, { depth: 0.24, bevelEnabled: false });
-      deckGeo.rotateX(Math.PI / 2);
-      const deck = new THREE.Mesh(deckGeo, woodMat);
-      deck.position.y = 2.55;
-      group.add(deck);
 
-      // Octagonal wooden lifeguard kiosk + sculpted hip roof
-      const kiosk = new THREE.Mesh(new THREE.CylinderGeometry(w * 0.42, w * 0.46, 2.1, 8), accentMat);
-      kiosk.position.y = 3.55;
-      kiosk.castShadow = castShadow;
-      group.add(kiosk);
-
-      const roof = new THREE.Mesh(new THREE.ConeGeometry(w * 0.64, 1.25, 8), mainMat);
-      roof.position.y = 5.15;
-      group.add(roof);
-
-      // Bright red/white TorusGeometry life-buoy mounted on the front rail
-      const buoy = new THREE.Mesh(
-        new THREE.TorusGeometry(0.32, 0.08, 8, 16),
-        new THREE.MeshStandardMaterial({ color: 0xff5a6e, roughness: 0.4 }),
+      const deck = MeshBuilder.CreateBox(
+        `deck_${b.id}`,
+        { width: w, height: 0.24, depth: d },
+        scene,
       );
-      buoy.position.set(-w * 0.46, 3.3, 0);
-      buoy.rotation.y = Math.PI / 2;
-      group.add(buoy);
-    } else if (isGlass) {
-      // Chamfered Octagonal Glass Skyscraper with tiered setback + rooftop crown & spire
-      const towerShape = makeOctagonShape(w, d, 2.2);
-      const towerGeo = new THREE.ExtrudeGeometry(towerShape, {
-        depth: b.height * 0.78,
-        bevelEnabled: false,
-      });
-      towerGeo.rotateX(-Math.PI / 2);
-      scaleExtrudeUVs(towerGeo, 0.11, 0.085);
-      const baseTower = new THREE.Mesh(towerGeo, mainMat);
-      baseTower.castShadow = castShadow;
-      baseTower.receiveShadow = true;
-      group.add(baseTower);
+      deck.position.y = 2.48;
+      deck.material = woodMat;
+      deck.parent = group;
 
-      // Tapered upper tier setback
-      const upperShape = makeOctagonShape(w * 0.76, d * 0.76, 1.8);
-      const upperGeo = new THREE.ExtrudeGeometry(upperShape, {
-        depth: b.height * 0.25,
-        bevelEnabled: true,
-        bevelThickness: 0.3,
-        bevelSize: 0.25,
-        bevelSegments: 2,
-      });
-      upperGeo.rotateX(-Math.PI / 2);
-      scaleExtrudeUVs(upperGeo, 0.11, 0.085);
-      const upperTower = new THREE.Mesh(upperGeo, mainMat);
-      upperTower.position.y = b.height * 0.76;
-      upperTower.castShadow = castShadow;
-      group.add(upperTower);
-
-      // Curved glass dome / crown finial + slender tapered mast
-      const crownRing = new THREE.Mesh(
-        new THREE.CylinderGeometry(w * 0.28, w * 0.36, 2.8, 12),
-        accentMat,
+      const kiosk = MeshBuilder.CreateCylinder(
+        `kiosk_${b.id}`,
+        { diameterTop: w * 0.78, diameterBottom: w * 0.86, height: 2.1, tessellation: 8 },
+        scene,
       );
-      crownRing.position.y = b.height + 1.5;
-      group.add(crownRing);
+      kiosk.position.y = 3.6;
+      kiosk.material = accentMat;
+      kiosk.parent = group;
+      addShadow(kiosk);
+
+      const roof = MeshBuilder.CreateCylinder(
+        `lRoof_${b.id}`,
+        { diameterTop: 0.1, diameterBottom: w * 1.25, height: 1.25, tessellation: 8 },
+        scene,
+      );
+      roof.position.y = 5.2;
+      roof.material = sharedRoofConcrete;
+      roof.parent = group;
+
+      const buoyMat = new PBRMaterial(`buoy_${b.id}`, scene);
+      buoyMat.albedoColor = new Color3(0.95, 0.24, 0.3);
+      buoyMat.roughness = 0.4;
+      const buoy = MeshBuilder.CreateTorus(
+        `lBuoy_${b.id}`,
+        { diameter: 0.68, thickness: 0.16, tessellation: 16 },
+        scene,
+      );
+      buoy.position.set(-w * 0.44, 3.35, 0);
+      buoy.rotation.z = Math.PI / 2;
+      buoy.material = buoyMat;
+      buoy.parent = group;
+    } else if (b.style === 'skyscraper') {
+      // Chamfered Octagonal Luxury Glass Curtain-Wall Skyscraper with Setback & Spire
+      const baseRing = makeOctagonPerimeter(w, d, 2.2);
+      const baseH = b.height * 0.76;
+      const baseWall = buildArchitecturalWallShell(
+        `skyBase_${b.id}`,
+        baseRing,
+        0,
+        baseH,
+        14,
+        14,
+        sharedSkyscraperMat,
+        scene,
+      );
+      baseWall.parent = group;
+      addShadow(baseWall);
+
+      const midSlab = buildRoofSlab(`skyMid_${b.id}`, baseRing, baseH, 0.5, accentMat, scene);
+      midSlab.parent = group;
+
+      const upperRing = makeOctagonPerimeter(w * 0.76, d * 0.76, 1.7);
+      const upperH = b.height * 0.26;
+      const upperWall = buildArchitecturalWallShell(
+        `skyTop_${b.id}`,
+        upperRing,
+        baseH + 0.4,
+        upperH,
+        12,
+        12,
+        sharedSkyscraperMat,
+        scene,
+      );
+      upperWall.parent = group;
+      addShadow(upperWall);
+
+      const roofSlab = buildRoofSlab(
+        `skyRoof_${b.id}`,
+        upperRing,
+        b.height + 0.2,
+        0.6,
+        sharedRoofConcrete,
+        scene,
+      );
+      roofSlab.parent = group;
+
+      // Rooftop mechanical crown & slender stainless steel spire
+      const crown = MeshBuilder.CreateCylinder(
+        `skyCrown_${b.id}`,
+        { diameterTop: Math.min(w, d) * 0.46, diameterBottom: Math.min(w, d) * 0.58, height: 2.6, tessellation: 12 },
+        scene,
+      );
+      crown.position.y = b.height + 1.8;
+      crown.material = accentMat;
+      crown.parent = group;
 
       if (b.height >= 32) {
-        const spire = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.1, 0.42, 10, 10),
-          new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.22, metalness: 0.85 }),
+        const spire = MeshBuilder.CreateCylinder(
+          `spire_${b.id}`,
+          { diameterTop: 0.14, diameterBottom: 0.72, height: 10.5, tessellation: 10 },
+          scene,
         );
-        spire.position.y = b.height + 7.5;
-        group.add(spire);
+        spire.position.y = b.height + 8.0;
+        spire.material = sharedSteelMat;
+        spire.parent = group;
       }
 
       if (b.hasNeonSign && b.neonColor !== undefined) {
-        const neonMat = new THREE.MeshStandardMaterial({
-          color: b.neonColor,
-          emissive: b.neonColor,
-          emissiveIntensity: 2.2,
-          roughness: 0.2,
-        });
-        const halo = new THREE.Mesh(
-          new THREE.TorusGeometry(Math.min(w, d) * 0.42, 0.22, 8, 24),
-          neonMat,
+        const neonMat = new PBRMaterial(`neon_${b.id}`, scene);
+        const col = hexToColor3(b.neonColor);
+        neonMat.albedoColor = col;
+        neonMat.emissiveColor = col;
+        neonMat.emissiveIntensity = 1.9;
+        const halo = MeshBuilder.CreateTorus(
+          `halo_${b.id}`,
+          { diameter: Math.min(w, d) * 0.76, thickness: 0.34, tessellation: 24 },
+          scene,
         );
-        halo.rotation.x = Math.PI / 2;
-        halo.position.y = b.height + 0.4;
-        group.add(halo);
+        halo.position.y = b.height + 0.9;
+        halo.material = neonMat;
+        halo.parent = group;
       }
     } else {
-      // Streamline Moderne Pastel Art Deco Hotel with rounded corners, wrap-around curved balconies & corner turret
-      const hotelShape = makeRoundedRectShape(w, d, 2.6);
-      const hotelGeo = new THREE.ExtrudeGeometry(hotelShape, {
-        depth: b.height,
-        bevelEnabled: true,
-        bevelThickness: 0.25,
-        bevelSize: 0.2,
-        bevelSegments: 3,
-      });
-      hotelGeo.rotateX(-Math.PI / 2);
-      scaleExtrudeUVs(hotelGeo, 0.1, 0.1);
-      const hotelMesh = new THREE.Mesh(hotelGeo, mainMat);
-      hotelMesh.castShadow = castShadow;
-      hotelMesh.receiveShadow = true;
-      group.add(hotelMesh);
+      // Photorealistic Streamline Moderne South Beach Art Deco Hotel
+      const hotelMat = new PBRMaterial(`hotel_${b.id}`, scene);
+      hotelMat.albedoTexture = textures.artDecoFacade;
+      // Gently blend warm pastel tint with the real cream limestone stucco photograph
+      const tint = hexToColor3(b.color);
+      hotelMat.albedoColor = Color3.Lerp(Color3.White(), tint, 0.38);
+      hotelMat.bumpTexture = textures.artDecoBump;
+      hotelMat.bumpTexture.level = 0.28;
+      hotelMat.metallic = 0.06;
+      hotelMat.roughness = 0.66;
 
-      // Wrap-around curved Art Deco brow awnings (at podium & roofline)
-      const browShape = makeRoundedRectShape(w + 1.1, d + 1.1, 3.0);
-      const browGeo = new THREE.ExtrudeGeometry(browShape, { depth: 0.52, bevelEnabled: false });
-      browGeo.rotateX(-Math.PI / 2);
-      const lowerBrow = new THREE.Mesh(browGeo, accentMat);
-      lowerBrow.position.y = 3.2;
-      const upperBrow = new THREE.Mesh(browGeo, accentMat);
-      upperBrow.position.y = b.height - 0.3;
-      group.add(lowerBrow, upperBrow);
-
-      // Cylindrical Streamline Moderne Rooftop Finial Turret
-      const turret = new THREE.Mesh(
-        new THREE.CylinderGeometry(Math.min(w, d) * 0.24, Math.min(w, d) * 0.28, 3.2, 16),
-        accentMat,
+      const ring = makeRoundedRectPerimeter(w, d, 2.5, 4);
+      const wall = buildArchitecturalWallShell(
+        `hWall_${b.id}`,
+        ring,
+        0,
+        b.height,
+        13.5,
+        12.5,
+        hotelMat,
+        scene,
       );
-      turret.position.y = b.height + 1.6;
-      const dome = new THREE.Mesh(
-        new THREE.SphereGeometry(Math.min(w, d) * 0.24, 14, 10, 0, Math.PI * 2, 0, Math.PI / 2),
-        new THREE.MeshStandardMaterial({ color: 0xfff8f0, roughness: 0.4 }),
-      );
-      dome.position.y = b.height + 3.2;
-      group.add(turret, dome);
+      wall.parent = group;
+      addShadow(wall);
 
-      // Curved Glowing Neon Accent Band
+      const roof = buildRoofSlab(`hRoof_${b.id}`, ring, b.height, 0.45, sharedRoofConcrete, scene);
+      roof.parent = group;
+
+      // Wrap-around curved Streamline Moderne architectural brow awnings
+      const browRing = makeRoundedRectPerimeter(w + 1.15, d + 1.15, 2.9, 4);
+      const lowerBrow = buildRoofSlab(`lBrow_${b.id}`, browRing, 3.1, 0.55, accentMat, scene);
+      lowerBrow.parent = group;
+      const upperBrow = buildRoofSlab(`uBrow_${b.id}`, browRing, b.height - 0.3, 0.55, accentMat, scene);
+      upperBrow.parent = group;
+
+      // Cylindrical Art Deco Penthouse Turret + Cream Stucco Dome
+      const turretR = Math.min(w, d) * 0.24;
+      const turret = MeshBuilder.CreateCylinder(
+        `tur_${b.id}`,
+        { diameterTop: turretR * 2, diameterBottom: turretR * 2.2, height: 3.1, tessellation: 18 },
+        scene,
+      );
+      turret.position.y = b.height + 1.8;
+      turret.material = accentMat;
+      turret.parent = group;
+
+      const dome = MeshBuilder.CreateSphere(
+        `dome_${b.id}`,
+        { diameter: turretR * 2, slice: 0.5, segments: 16 },
+        scene,
+      );
+      dome.position.y = b.height + 3.32;
+      dome.material = sharedRoofConcrete;
+      dome.parent = group;
+
+      // Subtle glowing Art Deco neon architectural accent strip along roofline brow
       if (b.hasNeonSign && b.neonColor !== undefined) {
-        const neonMat = new THREE.MeshStandardMaterial({
-          color: b.neonColor,
-          emissive: b.neonColor,
-          emissiveIntensity: 2.2,
-          roughness: 0.2,
-        });
-        const neonShape = makeRoundedRectShape(w + 1.25, d + 1.25, 3.1);
-        const neonGeo = new THREE.ExtrudeGeometry(neonShape, { depth: 0.24, bevelEnabled: false });
-        neonGeo.rotateX(-Math.PI / 2);
-        const neonBand = new THREE.Mesh(neonGeo, neonMat);
-        neonBand.position.y = b.height - 0.18;
-        group.add(neonBand);
+        const neonMat = new PBRMaterial(`hNeon_${b.id}`, scene);
+        const col = hexToColor3(b.neonColor);
+        neonMat.albedoColor = col;
+        neonMat.emissiveColor = col;
+        neonMat.emissiveIntensity = 1.9;
+        const neonRing = makeRoundedRectPerimeter(w + 1.28, d + 1.28, 3.0, 4);
+        const neonBand = buildArchitecturalWallShell(
+          `hNeonBand_${b.id}`,
+          neonRing,
+          b.height - 0.14,
+          0.22,
+          10,
+          1,
+          neonMat,
+          scene,
+        );
+        neonBand.parent = group;
       }
     }
-
-    scene.add(group);
   }
 
-  // 6. Sculpted Curved Tubular Steel Pay & Spray Arch (x = -29, z = 29)
-  const psGroup = new THREE.Group();
+  // 7. Curved Tubular Steel Pay & Spray Arch (x = -29, z = 29)
+  const psGroup = new TransformNode('paySpray', scene);
   psGroup.position.set(PAY_SPRAY_ZONE.x, 0, PAY_SPRAY_ZONE.z);
-  const steelMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.65 });
-  const cyanGlow = new THREE.MeshStandardMaterial({
-    color: 0x22d3ee,
-    emissive: 0x06b6d4,
-    emissiveIntensity: 2.2,
-    roughness: 0.15,
-  });
+  const archSteel = new PBRMaterial('psSteel', scene);
+  archSteel.albedoColor = new Color3(0.14, 0.19, 0.26);
+  archSteel.metallic = 0.78;
+  archSteel.roughness = 0.28;
 
-  const archMesh = new THREE.Mesh(
-    new THREE.TorusGeometry(5.2, 0.55, 12, 28, Math.PI),
-    steelMat,
+  const cyanNeon = new PBRMaterial('psCyan', scene);
+  cyanNeon.albedoColor = new Color3(0.14, 0.88, 0.96);
+  cyanNeon.emissiveColor = new Color3(0.06, 0.82, 0.95);
+  cyanNeon.emissiveIntensity = 2.0;
+
+  const archPath: Vector3[] = [];
+  for (let i = 0; i <= 18; i++) {
+    const a = (i / 18) * Math.PI;
+    archPath.push(new Vector3(Math.cos(a) * 5.2, 0.4 + Math.sin(a) * 5.4, 0));
+  }
+  const archTube = MeshBuilder.CreateTube(
+    'psArch',
+    { path: archPath, radius: 0.46, tessellation: 14 },
+    scene,
   );
-  archMesh.position.y = 0.6;
-  archMesh.castShadow = castShadow;
-  psGroup.add(archMesh);
+  archTube.material = archSteel;
+  archTube.parent = psGroup;
+  addShadow(archTube);
 
-  const neonArch = new THREE.Mesh(
-    new THREE.TorusGeometry(5.2, 0.2, 10, 28, Math.PI),
-    cyanGlow,
+  const neonTube = MeshBuilder.CreateTube(
+    'psNeonArch',
+    {
+      path: archPath.map((p) => new Vector3(p.x, p.y, 0.48)),
+      radius: 0.16,
+      tessellation: 10,
+    },
+    scene,
   );
-  neonArch.position.set(0, 0.6, 0.55);
-  psGroup.add(neonArch);
+  neonTube.material = cyanNeon;
+  neonTube.parent = psGroup;
 
-  const pad = new THREE.Mesh(
-    new THREE.RingGeometry(3.4, 4.1, 28),
-    new THREE.MeshBasicMaterial({ color: 0x22d3ee, side: THREE.DoubleSide }),
+  const padRing = MeshBuilder.CreateTorus(
+    'psPad',
+    { diameter: 7.4, thickness: 0.35, tessellation: 28 },
+    scene,
   );
-  pad.rotation.x = -Math.PI / 2;
-  pad.position.y = 0.08;
-  psGroup.add(pad);
-  scene.add(psGroup);
+  padRing.position.y = 0.08;
+  padRing.scaling.y = 0.12;
+  padRing.material = cyanNeon;
+  padRing.parent = psGroup;
 
-  // 7. Coastal Stunt Ramps (beveled metallic wedge + glowing chevron deck)
-  const rampDeckMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: textures.rampChevronMap,
-    roughness: 0.55,
-    metalness: 0.22,
-  });
-  const rampSideMat = new THREE.MeshStandardMaterial({
-    color: 0xff9f1c,
-    emissive: 0xd97706,
-    emissiveIntensity: 0.45,
-    roughness: 0.4,
-  });
+  // 8. Coastal Metallic Stunt Ramps with Hazard Chevron Deck
+  const rampDeckMat = new PBRMaterial('rampDeckMat', scene);
+  rampDeckMat.albedoTexture = textures.rampChevron;
+  rampDeckMat.metallic = 0.22;
+  rampDeckMat.roughness = 0.56;
+
+  const rampSideMat = new PBRMaterial('rampSideMat', scene);
+  rampSideMat.albedoColor = new Color3(0.92, 0.56, 0.12);
+  rampSideMat.metallic = 0.48;
+  rampSideMat.roughness = 0.38;
+
   for (const ramp of STUNT_RAMPS) {
-    const rGroup = new THREE.Group();
+    const rGroup = new TransformNode(`ramp_${ramp.id}`, scene);
     rGroup.position.set(ramp.x, 0, ramp.z);
     rGroup.rotation.y = ramp.heading;
 
-    const shape = new THREE.Shape();
-    shape.moveTo(-ramp.length / 2, 0);
-    shape.lineTo(ramp.length / 2, 0);
-    shape.lineTo(ramp.length / 2, ramp.height);
-    shape.quadraticCurveTo(0, ramp.height * 0.36, -ramp.length / 2, 0);
+    const hw = ramp.width / 2;
+    const hl = ramp.length / 2;
+    // Build smooth 3D wedge via Ribbon (left rail -> top slope -> right rail -> bottom)
+    const leftProfile = [
+      new Vector3(-hw, 0, -hl),
+      new Vector3(-hw, 0, hl),
+      new Vector3(-hw, ramp.height, hl),
+      new Vector3(-hw, 0, -hl),
+    ];
+    const rightProfile = [
+      new Vector3(hw, 0, -hl),
+      new Vector3(hw, 0, hl),
+      new Vector3(hw, ramp.height, hl),
+      new Vector3(hw, 0, -hl),
+    ];
+    const wedge = MeshBuilder.CreateRibbon(
+      `wedge_${ramp.id}`,
+      { pathArray: [leftProfile, rightProfile], sideOrientation: Mesh.DOUBLESIDE },
+      scene,
+    );
+    wedge.createNormals(true);
+    wedge.material = rampSideMat;
+    wedge.parent = rGroup;
+    addShadow(wedge);
 
-    const extrudeGeo = new THREE.ExtrudeGeometry(shape, {
-      depth: ramp.width,
-      bevelEnabled: false,
-    });
-    extrudeGeo.translate(0, 0, -ramp.width / 2);
-    extrudeGeo.rotateY(-Math.PI / 2);
-
-    const wedge = new THREE.Mesh(extrudeGeo, rampSideMat);
-    wedge.castShadow = castShadow;
-    wedge.receiveShadow = true;
-    rGroup.add(wedge);
+    // Side end caps for solid real-world steel ramp look
+    for (const sx of [-hw, hw]) {
+      const cap = MeshBuilder.CreateRibbon(
+        `rcap_${ramp.id}_${sx}`,
+        {
+          pathArray: [
+            [new Vector3(sx, 0, -hl), new Vector3(sx, 0, hl)],
+            [new Vector3(sx, 0, -hl), new Vector3(sx, ramp.height, hl)],
+          ],
+          sideOrientation: Mesh.DOUBLESIDE,
+        },
+        scene,
+      );
+      cap.createNormals(true);
+      cap.material = rampSideMat;
+      cap.parent = rGroup;
+    }
 
     const slopeLen = Math.hypot(ramp.length, ramp.height);
     const slopeAngle = Math.atan2(ramp.height, ramp.length);
-    const deck = new THREE.Mesh(new THREE.PlaneGeometry(ramp.width - 0.3, slopeLen), rampDeckMat);
-    deck.position.set(0, ramp.height * 0.5 + 0.06, 0);
-    deck.rotation.x = -Math.PI / 2 - slopeAngle;
-    rGroup.add(deck);
-
-    scene.add(rGroup);
+    const deck = MeshBuilder.CreateGround(
+      `rdeck_${ramp.id}`,
+      { width: ramp.width - 0.25, height: slopeLen },
+      scene,
+    );
+    deck.position.set(0, ramp.height * 0.5 + 0.05, 0);
+    deck.rotation.x = -slopeAngle;
+    deck.material = rampDeckMat;
+    deck.parent = rGroup;
   }
 
-  // 8. Marina Boardwalk Pier & Sculpted Pointed-Bow Speed Yachts (with wave bobbing refs!)
-  const pierWood = new THREE.MeshStandardMaterial({ color: 0x8d6346, roughness: 0.85 });
-  const pier = new THREE.Mesh(new THREE.BoxGeometry(36, 0.5, 9), pierWood);
+  // 9. Marina Timber Boardwalk Pier & Luxury Pointed-Bow Speed Yachts
+  const pierWoodMat = new PBRMaterial('pierWood', scene);
+  pierWoodMat.albedoColor = new Color3(0.48, 0.34, 0.23);
+  pierWoodMat.roughness = 0.84;
+  const pier = MeshBuilder.CreateBox('marinaPier', { width: 36, height: 0.55, depth: 9 }, scene);
   pier.position.set(98, 0.25, 58);
-  pier.receiveShadow = true;
-  scene.add(pier);
+  pier.material = pierWoodMat;
+  pier.receiveShadows = true;
 
-  // Pier wooden mooring bollards along edges
-  const bollardGeo = new THREE.CylinderGeometry(0.2, 0.24, 1.35, 8);
   for (let bx = 84; bx <= 114; bx += 6) {
     for (const bz of [53.8, 62.2]) {
-      const post = new THREE.Mesh(bollardGeo, pierWood);
-      post.position.set(bx, 0.45, bz);
-      scene.add(post);
+      const bollard = MeshBuilder.CreateCylinder(
+        `bol_${bx}_${bz}`,
+        { diameterTop: 0.36, diameterBottom: 0.44, height: 1.35, tessellation: 10 },
+        scene,
+      );
+      bollard.position.set(bx, 0.45, bz);
+      bollard.material = pierWoodMat;
     }
   }
 
-  const hullShape = new THREE.Shape();
-  hullShape.moveTo(0, 4.4); // Pointed bow
-  hullShape.quadraticCurveTo(1.55, 2.2, 1.45, -3.4);
-  hullShape.lineTo(-1.45, -3.4);
-  hullShape.quadraticCurveTo(-1.55, 2.2, 0, 4.4);
-  const hullGeo = new THREE.ExtrudeGeometry(hullShape, {
-    depth: 1.05,
-    bevelEnabled: true,
-    bevelThickness: 0.16,
-    bevelSize: 0.12,
-    bevelSegments: 3,
-  });
-  hullGeo.rotateX(Math.PI / 2);
+  const yachtHullMat = new PBRMaterial('yachtHull', scene);
+  yachtHullMat.albedoColor = new Color3(0.97, 0.96, 0.94);
+  yachtHullMat.metallic = 0.14;
+  yachtHullMat.roughness = 0.16;
+  yachtHullMat.clearCoat.isEnabled = true;
+  yachtHullMat.clearCoat.intensity = 1.0;
 
-  const boatHullMat = new THREE.MeshPhysicalMaterial({
-    color: 0xfff8f0,
-    roughness: 0.18,
-    metalness: 0.15,
-    clearcoat: 1.0,
-  });
-  const boatGlassMat = new THREE.MeshPhysicalMaterial({
-    color: 0x13263f,
-    roughness: 0.08,
-    metalness: 0.85,
-  });
-  const boatAccentMat = new THREE.MeshStandardMaterial({ color: 0x0ea5e9, roughness: 0.28 });
+  const yachtGlassMat = new PBRMaterial('yachtGlass', scene);
+  yachtGlassMat.albedoColor = new Color3(0.06, 0.13, 0.22);
+  yachtGlassMat.metallic = 0.92;
+  yachtGlassMat.roughness = 0.06;
+
+  const yachtBlueMat = new PBRMaterial('yachtBlue', scene);
+  yachtBlueMat.albedoColor = new Color3(0.06, 0.56, 0.86);
+  yachtBlueMat.metallic = 0.35;
+  yachtBlueMat.roughness = 0.25;
 
   const yachts: BuiltCityRefs['yachts'] = [];
-  for (const [bx, bz, rot, phase] of [
+  const yachtDefs: Array<[number, number, number, number]> = [
     [108, 45, 0.25, 0.0],
     [114, 71, -0.35, 1.7],
     [106, -12, 0.12, 3.1],
     [118, 20, -0.18, 4.4],
-  ]) {
-    const boat = new THREE.Group();
+  ];
+
+  yachtDefs.forEach(([bx, bz, rot, phase], yi) => {
+    const boat = new TransformNode(`yacht_${yi}`, scene);
     boat.position.set(bx, -0.15, bz);
     boat.rotation.y = rot;
 
-    const hull = new THREE.Mesh(hullGeo, boatHullMat);
-    hull.position.y = 0.55;
-    boat.add(hull);
+    // Lofted 3D V-hull luxury cruiser (pointed bow -> flared beam -> flat transom)
+    const zStations = [4.6, 3.2, 1.4, -0.8, -2.6, -3.6];
+    const widths = [0.04, 1.05, 1.55, 1.62, 1.52, 1.4];
+    const keelYs = [0.5, -0.32, -0.42, -0.38, -0.3, -0.22];
+    const gunwaleYs = [1.05, 0.92, 0.84, 0.78, 0.74, 0.72];
 
-    // Sculpted teardrop flybridge cabin
-    const cabin = new THREE.Mesh(new THREE.CapsuleGeometry(0.95, 1.9, 4, 12), boatGlassMat);
-    cabin.rotation.x = Math.PI / 2;
-    cabin.scale.set(1.05, 1, 0.58);
-    cabin.position.set(0, 0.95, -0.45);
-    boat.add(cabin);
-
-    // Sleek TorusGeometry radar arch
-    const radarArch = new THREE.Mesh(
-      new THREE.TorusGeometry(1.12, 0.09, 8, 18, Math.PI),
-      boatAccentMat,
+    const hullRows: Vector3[][] = zStations.map((z, idx) => {
+      const w = widths[idx];
+      const ky = keelYs[idx];
+      const gy = gunwaleYs[idx];
+      return [
+        new Vector3(0, ky, z),
+        new Vector3(-w * 0.72, (ky + gy) * 0.45, z),
+        new Vector3(-w, gy, z),
+        new Vector3(0, gy + 0.06, z),
+        new Vector3(w, gy, z),
+        new Vector3(w * 0.72, (ky + gy) * 0.45, z),
+        new Vector3(0, ky, z),
+      ];
+    });
+    const hull = MeshBuilder.CreateRibbon(
+      `yHull_${yi}`,
+      { pathArray: hullRows, closePath: true, sideOrientation: Mesh.DOUBLESIDE },
+      scene,
     );
-    radarArch.position.set(0, 1.05, -1.2);
-    radarArch.rotation.x = -0.25;
-    boat.add(radarArch);
+    hull.createNormals(true);
+    hull.material = yachtHullMat;
+    hull.parent = boat;
 
-    scene.add(boat);
-    yachts.push({ group: boat, baseY: -0.15, phase });
-  }
+    const cabin = MeshBuilder.CreateSphere(
+      `yCab_${yi}`,
+      { diameterX: 2.0, diameterY: 1.15, diameterZ: 3.4, segments: 12 },
+      scene,
+    );
+    cabin.position.set(0, 1.05, -0.45);
+    cabin.material = yachtGlassMat;
+    cabin.parent = boat;
 
-  // 9. Curved-Trunk Coconut Palms (TubeGeometry along sweeping 3D CatmullRomCurve3 + coconuts + 8 arched fronds!)
+    const radarPath: Vector3[] = [];
+    for (let i = 0; i <= 12; i++) {
+      const a = (i / 12) * Math.PI;
+      radarPath.push(new Vector3(Math.cos(a) * 1.15, 0.9 + Math.sin(a) * 1.15, -1.25 - Math.sin(a) * 0.25));
+    }
+    const radarArch = MeshBuilder.CreateTube(
+      `yArch_${yi}`,
+      { path: radarPath, radius: 0.085, tessellation: 10 },
+      scene,
+    );
+    radarArch.material = yachtBlueMat;
+    radarArch.parent = boat;
+
+    yachts.push({ node: boat, baseY: -0.15, phase });
+  });
+
+  // 10. Real-World Curved Coconut Palms (Fibrous Bark Tube + Coconuts + 8 Arched Glossy Fronds using ThinInstances!)
   const palmCoords: Array<[number, number]> = [];
   for (let z = -64; z <= 64; z += 16) {
-    palmCoords.push([67.5, z]); // Ocean Drive beachside palms
-    palmCoords.push([48.5, z]); // Ocean Drive hotel sidewalk palms
+    palmCoords.push([67.5, z]);
+    palmCoords.push([48.5, z]);
     if (Math.abs(z) > 10) {
       palmCoords.push([9.5, z]);
       palmCoords.push([-9.5, z]);
@@ -546,154 +788,164 @@ export function buildSculptedCoastalCity(
     palmCoords.push([x, -67.5]);
   }
 
-  // Sweeping curved trunk curve (curves gracefully outward like authentic Miami coastal palms!)
-  const trunkCurve = new THREE.CatmullRomCurve3([
-    new THREE.Vector3(0, 0, 0),
-    new THREE.Vector3(0.35, 2.7, 0.12),
-    new THREE.Vector3(0.95, 5.6, 0.28),
-    new THREE.Vector3(1.45, 8.4, 0.35),
-  ]);
-  const trunkGeo = new THREE.TubeGeometry(trunkCurve, 12, 0.22, 8, false);
-  // Taper radius smoothly from sturdy base to slender crown
-  const tPos = trunkGeo.attributes.position;
-  for (let i = 0; i < tPos.count; i++) {
-    const py = tPos.getY(i);
-    const t = Math.max(0, Math.min(1, py / 8.4));
-    const center = trunkCurve.getPoint(t);
-    const taper = 1.35 - t * 0.65;
-    tPos.setXYZ(
-      i,
-      center.x + (tPos.getX(i) - center.x) * taper,
-      py,
-      center.z + (tPos.getZ(i) - center.z) * taper,
-    );
+  // Sweeping curved coconut palm trunk with natural organic taper
+  const trunkPts: Vector3[] = [];
+  const trunkSegs = 12;
+  for (let i = 0; i <= trunkSegs; i++) {
+    const t = i / trunkSegs;
+    trunkPts.push(new Vector3(Math.pow(t, 1.55) * 1.45, t * 8.5, Math.pow(t, 1.4) * 0.35));
   }
-  trunkGeo.computeVertexNormals();
-
-  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x8b674d, roughness: 0.88 });
-  const trunkInst = new THREE.InstancedMesh(trunkGeo, trunkMat, palmCoords.length);
-
-  // Coconut clusters (3 coconuts at top of each curved palm trunk)
-  const cocoGeo = new THREE.SphereGeometry(0.18, 8, 6);
-  const cocoMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.78 });
-  const cocoInst = new THREE.InstancedMesh(cocoGeo, cocoMat, palmCoords.length * 3);
-
-  // Graceful arched palm frond blade
-  const frondShape = new THREE.Shape();
-  frondShape.moveTo(0, 0);
-  frondShape.quadraticCurveTo(0.48, 1.3, 0, 3.55);
-  frondShape.quadraticCurveTo(-0.48, 1.3, 0, 0);
-  const singleFrondGeo = new THREE.ShapeGeometry(frondShape, 8);
-  const fPos = singleFrondGeo.attributes.position;
-  for (let i = 0; i < fPos.count; i++) {
-    const yDist = fPos.getY(i);
-    const droop = -0.15 * yDist * yDist + 0.42 * yDist;
-    fPos.setXYZ(i, fPos.getX(i), droop, yDist);
-  }
-  singleFrondGeo.computeVertexNormals();
-
-  const frondsPerTree = 8;
-  const frondMat = new THREE.MeshStandardMaterial({
-    color: 0x34a062,
-    roughness: 0.65,
-    metalness: 0.05,
-    side: THREE.DoubleSide,
-  });
-  const frondInst = new THREE.InstancedMesh(
-    singleFrondGeo,
-    frondMat,
-    palmCoords.length * frondsPerTree,
+  const trunkMaster = MeshBuilder.CreateTube(
+    'palmTrunkMaster',
+    {
+      path: trunkPts,
+      radiusFunction: (i) => {
+        const t = i / trunkSegs;
+        return 0.33 * (1 - t * 0.56);
+      },
+      tessellation: 9,
+      sideOrientation: Mesh.DOUBLESIDE,
+    },
+    scene,
   );
+  const trunkMat = new PBRMaterial('palmBarkMat', scene);
+  trunkMat.albedoTexture = textures.palmBark;
+  trunkMat.metallic = 0.02;
+  trunkMat.roughness = 0.88;
+  trunkMaster.material = trunkMat;
 
-  const tint = new THREE.Color();
-  const frondQuat = new THREE.Quaternion();
-  const frondEuler = new THREE.Euler();
-  const trunkTopLocal = trunkCurve.getPoint(1);
-  let frondIdx = 0;
+  const cocoMaster = MeshBuilder.CreateSphere('cocoMaster', { diameter: 0.36, segments: 8 }, scene);
+  const cocoMat = new PBRMaterial('cocoMat', scene);
+  cocoMat.albedoColor = new Color3(0.36, 0.22, 0.12);
+  cocoMat.roughness = 0.72;
+  cocoMaster.material = cocoMat;
+
+  // Sculpted arched palm frond blade with central spine V-fold (3-point curved cross section!)
+  const frondRows: Vector3[][] = [];
+  const fSegs = 8;
+  for (let i = 0; i <= fSegs; i++) {
+    const t = i / fSegs;
+    const z = t * 3.6;
+    const width = Math.sin(Math.pow(t, 0.75) * Math.PI) * 0.52;
+    const spineY = -0.14 * z * z + 0.42 * z;
+    const edgeDroop = spineY - width * 0.34;
+    frondRows.push([
+      new Vector3(-width, edgeDroop, z),
+      new Vector3(0, spineY, z),
+      new Vector3(width, edgeDroop, z),
+    ]);
+  }
+  const frondMaster = MeshBuilder.CreateRibbon(
+    'palmFrondMaster',
+    { pathArray: frondRows, sideOrientation: Mesh.DOUBLESIDE },
+    scene,
+  );
+  frondMaster.createNormals(true);
+  const frondMat = new PBRMaterial('palmFrondMat', scene);
+  frondMat.albedoColor = new Color3(0.18, 0.56, 0.28);
+  frondMat.metallic = 0.04;
+  frondMat.roughness = 0.44;
+  frondMat.clearCoat.isEnabled = true;
+  frondMat.clearCoat.intensity = 0.25;
+  frondMaster.material = frondMat;
+
+  const trunkTopLocal = trunkPts[trunkPts.length - 1];
+  const frondsPerTree = 8;
+  const trunkMatrices = new Float32Array(palmCoords.length * 16);
+  const cocoMatrices = new Float32Array(palmCoords.length * 3 * 16);
+  const frondMatrices = new Float32Array(palmCoords.length * frondsPerTree * 16);
+
+  const tmpMat = new Matrix();
+  const tmpScale = new Vector3();
+  const tmpPos = new Vector3();
+  const tmpQuat = new Quaternion();
+
   let cocoIdx = 0;
+  let frondIdx = 0;
 
   palmCoords.forEach(([px, pz], idx) => {
     const s = 0.88 + ((idx * 17) % 28) * 0.01;
     const yaw = (idx * 1.61) % (Math.PI * 2);
-    _quat.setFromEuler(new THREE.Euler(0, yaw, 0));
-    _scale.set(s, s, s);
-    _mat4.compose(_v3A.set(px, 0, pz), _quat, _scale);
-    trunkInst.setMatrixAt(idx, _mat4);
+    Quaternion.RotationYawPitchRollToRef(yaw, 0, 0, tmpQuat);
+    tmpScale.set(s, s, s);
+    tmpPos.set(px, 0, pz);
+    Matrix.ComposeToRef(tmpScale, tmpQuat, tmpPos, tmpMat);
+    tmpMat.copyToArray(trunkMatrices, idx * 16);
 
-    // Exact curved-trunk crown anchor in world space
-    const crownOffset = trunkTopLocal.clone().multiplyScalar(s).applyQuaternion(_quat);
-    const topX = px + crownOffset.x;
-    const topY = crownOffset.y;
-    const topZ = pz + crownOffset.z;
+    // Exact world-space crown anchor at tip of curved palm trunk
+    const topRot = Vector3.TransformCoordinates(trunkTopLocal.scale(s), Matrix.RotationY(yaw));
+    const topX = px + topRot.x;
+    const topY = topRot.y;
+    const topZ = pz + topRot.z;
 
     for (let c = 0; c < 3; c++) {
       const ca = yaw + (c / 3) * Math.PI * 2;
-      _mat4.compose(
-        _v3A.set(topX + Math.cos(ca) * 0.22 * s, topY - 0.16 * s, topZ + Math.sin(ca) * 0.22 * s),
-        _quat,
-        _scale,
-      );
-      cocoInst.setMatrixAt(cocoIdx++, _mat4);
+      tmpPos.set(topX + Math.cos(ca) * 0.22 * s, topY - 0.16 * s, topZ + Math.sin(ca) * 0.22 * s);
+      Matrix.ComposeToRef(tmpScale, tmpQuat, tmpPos, tmpMat);
+      tmpMat.copyToArray(cocoMatrices, cocoIdx * 16);
+      cocoIdx += 1;
     }
 
     for (let f = 0; f < frondsPerTree; f++) {
       const angle = yaw + (f / frondsPerTree) * Math.PI * 2 + (idx % 2) * 0.2;
-      const pitch = 0.08 + (f % 2) * 0.2;
-      frondEuler.set(pitch, angle, 0, 'YXZ');
-      frondQuat.setFromEuler(frondEuler);
-      _mat4.compose(_v3A.set(topX, topY, topZ), frondQuat, _scale);
-      frondInst.setMatrixAt(frondIdx, _mat4);
-
-      tint.setHSL(0.37 + (((idx + f) % 5) - 2) * 0.015, 0.56, 0.34 + (f % 2) * 0.05);
-      frondInst.setColorAt(frondIdx, tint);
+      const pitch = 0.12 + (f % 2) * 0.22;
+      Quaternion.RotationYawPitchRollToRef(angle, pitch, 0, tmpQuat);
+      tmpPos.set(topX, topY, topZ);
+      Matrix.ComposeToRef(tmpScale, tmpQuat, tmpPos, tmpMat);
+      tmpMat.copyToArray(frondMatrices, frondIdx * 16);
       frondIdx += 1;
     }
   });
-  trunkInst.computeBoundingSphere();
-  cocoInst.computeBoundingSphere();
-  frondInst.computeBoundingSphere();
-  scene.add(trunkInst, cocoInst, frondInst);
 
-  // 10. Mission Starter Beacons + Active Checkpoint Beacon
-  const beaconGroup = new THREE.Group();
-  scene.add(beaconGroup);
+  trunkMaster.thinInstanceSetBuffer('matrix', trunkMatrices, 16, true);
+  cocoMaster.thinInstanceSetBuffer('matrix', cocoMatrices, 16, true);
+  frondMaster.thinInstanceSetBuffer('matrix', frondMatrices, 16, true);
 
-  const starterGeo = new THREE.CylinderGeometry(1.1, 1.1, 18, 16, 1, true);
-  const starterMat = new THREE.MeshBasicMaterial({
-    color: 0xffbe0b,
-    transparent: true,
-    opacity: 0.32,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  });
-  const starterBeacons: THREE.Mesh[] = [];
+  // 11. Mission Starter Beacons + Active Checkpoint Beacon
+  const starterMat = new StandardMaterial('starterBeaconMat', scene);
+  starterMat.emissiveColor = new Color3(1.0, 0.76, 0.08);
+  starterMat.alpha = 0.34;
+  starterMat.disableLighting = true;
+  starterMat.backFaceCulling = false;
+
+  const starterBeacons: Mesh[] = [];
   for (const ms of MISSION_STARTERS) {
-    const beam = new THREE.Mesh(starterGeo, starterMat);
+    const beam = MeshBuilder.CreateCylinder(
+      `ms_${ms.id}`,
+      { diameter: 2.2, height: 18, tessellation: 18 },
+      scene,
+    );
     beam.position.set(ms.x, 9, ms.z);
-    beaconGroup.add(beam);
+    beam.material = starterMat;
     starterBeacons.push(beam);
   }
 
-  const activeGeo = new THREE.CylinderGeometry(2.6, 2.6, 28, 18, 1, true);
-  const activeMat = new THREE.MeshBasicMaterial({
-    color: 0xff5a6e,
-    transparent: true,
-    opacity: 0.38,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  });
-  const activeBeaconMesh = new THREE.Mesh(activeGeo, activeMat);
-  activeBeaconMesh.visible = false;
-  beaconGroup.add(activeBeaconMesh);
+  const activeMat = new StandardMaterial('activeBeaconMat', scene);
+  activeMat.emissiveColor = new Color3(1.0, 0.34, 0.44);
+  activeMat.alpha = 0.4;
+  activeMat.disableLighting = true;
+  activeMat.backFaceCulling = false;
 
-  const ringGeo = new THREE.RingGeometry(2.8, 3.8, 24);
-  ringGeo.rotateX(-Math.PI / 2);
-  const activeBeaconRing = new THREE.Mesh(
-    ringGeo,
-    new THREE.MeshBasicMaterial({ color: 0xffd166, side: THREE.DoubleSide }),
+  const activeBeaconMesh = MeshBuilder.CreateCylinder(
+    'activeBeacon',
+    { diameter: 5.2, height: 28, tessellation: 20 },
+    scene,
   );
-  activeBeaconRing.visible = false;
-  beaconGroup.add(activeBeaconRing);
+  activeBeaconMesh.material = activeMat;
+  activeBeaconMesh.isVisible = false;
+
+  const ringMat = new StandardMaterial('activeRingMat', scene);
+  ringMat.emissiveColor = new Color3(1.0, 0.84, 0.38);
+  ringMat.disableLighting = true;
+
+  const activeBeaconRing = MeshBuilder.CreateTorus(
+    'activeRing',
+    { diameter: 6.8, thickness: 0.55, tessellation: 28 },
+    scene,
+  );
+  activeBeaconRing.scaling.y = 0.15;
+  activeBeaconRing.material = ringMat;
+  activeBeaconRing.isVisible = false;
 
   return {
     waterMesh,

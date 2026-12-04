@@ -1,11 +1,29 @@
-import * as THREE from 'three';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import {
+  Color3,
+  Color4,
+  DirectionalLight,
+  Engine,
+  FreeCamera,
+  GlowLayer,
+  HemisphericLight,
+  ImageProcessingConfiguration,
+  Matrix,
+  Mesh,
+  MeshBuilder,
+  Quaternion,
+  Scene,
+  ShadowGenerator,
+  StandardMaterial,
+  type TransformNode,
+  Vector3,
+} from '@babylonjs/core';
 import { ViceAudioEngine } from './audio';
 import { buildSculptedCoastalCity, type BuiltCityRefs } from './cityBuilder';
 import {
   buildCharacterRig,
   buildDynamicPropMesh,
   buildVehicleRig,
+  hexToColor3,
   type CharacterRig,
   type VehicleRig,
 } from './meshes';
@@ -27,7 +45,7 @@ import {
   stepMissionProgress,
   updateWantedHeat,
 } from './rules';
-import { createProceduralTextures, type ProceduralTextureSet } from './textures';
+import { createBabylonTextures, type BabylonTextureSet } from './textures';
 import type {
   DistrictId,
   DynamicPropState,
@@ -72,19 +90,14 @@ interface ParticleSlot {
   life: number;
   maxLife: number;
   scale: number;
-  color: THREE.Color;
+  r: number;
+  g: number;
+  b: number;
 }
 
 const MAX_PARTICLES = 180;
 const BEST_CASH_KEY = 'solara_vice_best_cash_v1';
 const RESPRAY_COLORS = [0xff5a6e, 0x2ec4b6, 0xffbe0b, 0x3a86ff, 0xfb5607, 0xf8f9fa];
-
-// Reusable scratch math objects (zero per-frame GC allocation)
-const _v3A = new THREE.Vector3();
-const _v3B = new THREE.Vector3();
-const _mat4 = new THREE.Matrix4();
-const _quat = new THREE.Quaternion();
-const _scale = new THREE.Vector3();
 
 function detectSoftwareWebGL(): boolean {
   try {
@@ -102,15 +115,18 @@ function detectSoftwareWebGL(): boolean {
 
 export class SolaraViceEngine {
   private container: HTMLElement;
+  private canvas!: HTMLCanvasElement;
   private onHudUpdate: (snapshot: HudSnapshot) => void;
   private radarCanvas: HTMLCanvasElement | null = null;
   private radarCtx: CanvasRenderingContext2D | null = null;
 
   private isSoftwareGl: boolean;
-  private renderer!: THREE.WebGLRenderer;
-  private scene!: THREE.Scene;
-  private camera!: THREE.PerspectiveCamera;
-  private textures!: ProceduralTextureSet;
+  private engine!: Engine;
+  private scene!: Scene;
+  private camera!: FreeCamera;
+  private shadowGen: ShadowGenerator | null = null;
+  private glowLayer: GlowLayer | null = null;
+  private textures!: BabylonTextureSet;
   private audio = new ViceAudioEngine();
 
   private frameId = 0;
@@ -150,21 +166,29 @@ export class SolaraViceEngine {
   private vehicles: VehicleState[] = [];
   private vehicleRigs = new Map<string, VehicleRig>();
   private dynamicProps: DynamicPropState[] = [];
-  private propMeshes = new Map<string, THREE.Group>();
+  private propMeshes = new Map<string, TransformNode>();
   private hydrantPipeAnchors = new Map<string, { x: number; z: number }>();
   private policeCounter = 0;
 
   // Dynamic Scene Meshes
-  private waterMesh!: THREE.Mesh;
   private yachts: BuiltCityRefs['yachts'] = [];
-  private activeBeaconMesh!: THREE.Mesh;
-  private activeBeaconRing!: THREE.Mesh;
-  private starterBeacons: THREE.Mesh[] = [];
-  private particleInstanced!: THREE.InstancedMesh;
+  private activeBeaconMesh!: Mesh;
+  private activeBeaconRing!: Mesh;
+  private starterBeacons: Mesh[] = [];
+  private particleMesh!: Mesh;
+  private particleMatrices!: Float32Array;
+  private particleColors!: Float32Array;
   private particles: ParticleSlot[] = [];
   private particleCursor = 0;
 
-  // Input State (separated held vs edge-triggered justPressed)
+  // Reusable scratch objects (zero per-frame allocations)
+  private readonly _v3A = new Vector3();
+  private readonly _v3B = new Vector3();
+  private readonly _mat = new Matrix();
+  private readonly _scale = new Vector3();
+  private readonly _quat = Quaternion.Identity();
+
+  // Input State
   private heldKeys = new Set<string>();
   private justPressed = new Set<string>();
   private resizeObserver: ResizeObserver | null = null;
@@ -180,10 +204,10 @@ export class SolaraViceEngine {
         this.bestCash = saved;
       }
     } catch {
-      // Ignore storage access restrictions
+      // Ignore storage restrictions
     }
 
-    this.initRendererAndScene();
+    this.initEngineAndScene();
     this.buildCoastalCity();
     this.initParticlePool();
     this.resetWorldState('ocean_drive', false);
@@ -212,7 +236,6 @@ export class SolaraViceEngine {
     if (district) this.activeDistrict = district;
     this.resetWorldState(this.activeDistrict, false);
     this.setPhase('playing');
-    // Immediately place player beside their car looking down the skyline avenue
     this.snapCameraToGameplay();
     this.showBanner(
       DISTRICT_SPAWNS[this.activeDistrict].label,
@@ -276,107 +299,71 @@ export class SolaraViceEngine {
     }
   }
 
-  private initRendererAndScene(): void {
-    const width = Math.max(1, this.container.clientWidth || window.innerWidth);
-    const height = Math.max(1, this.container.clientHeight || window.innerHeight);
+  private initEngineAndScene(): void {
+    this.canvas = document.createElement('canvas');
+    this.canvas.style.display = 'block';
+    this.canvas.style.width = '100%';
+    this.canvas.style.height = '100%';
+    this.canvas.setAttribute('data-testid', 'game-canvas');
+    this.container.appendChild(this.canvas);
 
-    this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl,
+    this.engine = new Engine(this.canvas, !this.isSoftwareGl, {
+      preserveDrawingBuffer: false,
+      stencil: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
-    this.renderer.setSize(width, height);
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-
-    this.renderer.domElement.style.display = 'block';
-    this.renderer.domElement.style.width = '100%';
-    this.renderer.domElement.style.height = '100%';
-    this.renderer.domElement.setAttribute('data-testid', 'game-canvas');
-    this.container.appendChild(this.renderer.domElement);
-
-    this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0xe69578);
-    this.scene.fog = new THREE.FogExp2(0xe69578, 0.0044);
-
-    // Studio RoomEnvironment reflection map on every device so metallic cars & glass pop
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    pmrem.dispose();
-
-    this.camera = new THREE.PerspectiveCamera(60, width / height, 0.4, 480);
-
-    // Warm Golden-Hour Sunset Key Light + Cool Twilight/Sand Hemisphere Fill
-    const sun = new THREE.DirectionalLight(0xffc994, 2.3);
-    sun.position.set(-90, 74, -55);
-    sun.castShadow = !this.isSoftwareGl;
-    sun.shadow.mapSize.width = 1024;
-    sun.shadow.mapSize.height = 1024;
-    sun.shadow.camera.near = 20;
-    sun.shadow.camera.far = 260;
-    sun.shadow.camera.left = -115;
-    sun.shadow.camera.right = 115;
-    sun.shadow.camera.top = 115;
-    sun.shadow.camera.bottom = -115;
-    sun.shadow.bias = -0.0005;
-    sun.shadow.normalBias = 0.025;
-    this.scene.add(sun);
-
-    const hemi = new THREE.HemisphereLight(0x8ba4e8, 0xd99e77, 0.95);
-    this.scene.add(hemi);
-
-    // Sunset Sky Dome (vibrant Vice coastal gradient: peach gold -> warm rose coral -> twilight indigo)
-    const skyGeo = new THREE.SphereGeometry(360, 24, 16);
-    const skyMat = new THREE.ShaderMaterial({
-      side: THREE.BackSide,
-      depthWrite: false,
-      uniforms: {
-        topColor: { value: new THREE.Color(0x28366e) },
-        midColor: { value: new THREE.Color(0xe06d88) },
-        bottomColor: { value: new THREE.Color(0xffb570) },
-      },
-      vertexShader: `
-        varying vec3 vWorldPos;
-        void main() {
-          vec4 wp = modelMatrix * vec4(position, 1.0);
-          vWorldPos = wp.xyz;
-          gl_Position = projectionMatrix * viewMatrix * wp;
-        }
-      `,
-      fragmentShader: `
-        uniform vec3 topColor;
-        uniform vec3 midColor;
-        uniform vec3 bottomColor;
-        varying vec3 vWorldPos;
-        void main() {
-          float h = normalize(vWorldPos).y;
-          vec3 col = mix(bottomColor, midColor, smoothstep(0.0, 0.26, max(0.0, h)));
-          col = mix(col, topColor, smoothstep(0.22, 0.68, max(0.0, h)));
-          gl_FragColor = vec4(col, 1.0);
-        }
-      `,
-    });
-    const skyDome = new THREE.Mesh(skyGeo, skyMat);
-    this.scene.add(skyDome);
-
-    // Golden Sun Disc high above the coastal skyline
-    const sunDisc = new THREE.Mesh(
-      new THREE.CircleGeometry(24, 24),
-      new THREE.MeshBasicMaterial({ color: 0xffebb8, fog: false }),
+    this.engine.setHardwareScalingLevel(
+      this.isSoftwareGl ? 1 : 1 / Math.min(window.devicePixelRatio || 1, 2),
     );
-    sunDisc.position.set(-200, 74, -140);
-    sunDisc.lookAt(0, 0, 0);
-    this.scene.add(sunDisc);
 
-    this.textures = createProceduralTextures(this.renderer.capabilities.getMaxAnisotropy());
+    this.scene = new Scene(this.engine);
+    // Right-handed coordinate system matches our verified physics/world coordinate convention 1:1!
+    this.scene.useRightHandedSystem = true;
+    this.scene.clearColor = new Color4(0.88, 0.56, 0.44, 1);
+    this.scene.fogMode = Scene.FOGMODE_EXP2;
+    this.scene.fogColor = new Color3(0.88, 0.57, 0.45);
+    this.scene.fogDensity = 0.0034;
+
+    // ACES Filmic Tone Mapping + Cinematic Golden-Hour Image Processing
+    this.scene.imageProcessingConfiguration.toneMappingEnabled = true;
+    this.scene.imageProcessingConfiguration.toneMappingType =
+      ImageProcessingConfiguration.TONEMAPPING_ACES;
+    this.scene.imageProcessingConfiguration.exposure = 1.12;
+    this.scene.imageProcessingConfiguration.contrast = 1.08;
+
+    this.camera = new FreeCamera('mainCam', new Vector3(58, 12, 32), this.scene);
+    this.camera.minZ = 0.4;
+    this.camera.maxZ = 900;
+    this.camera.fov = (60 * Math.PI) / 180;
+
+    // Golden-Hour Coastal Sun Key Light + Warm/Twilight Sky Hemisphere Bounce
+    const sun = new DirectionalLight('sunLight', new Vector3(0.62, -0.58, 0.52).normalize(), this.scene);
+    sun.position = new Vector3(-90, 82, -70);
+    sun.diffuse = new Color3(1.0, 0.8, 0.58);
+    sun.specular = new Color3(1.0, 0.86, 0.68);
+    sun.intensity = 2.6;
+
+    const hemi = new HemisphericLight('hemiLight', new Vector3(0, 1, 0), this.scene);
+    hemi.diffuse = new Color3(0.56, 0.66, 0.92);
+    hemi.groundColor = new Color3(0.76, 0.56, 0.42);
+    hemi.intensity = 0.85;
+
+    if (!this.isSoftwareGl) {
+      this.shadowGen = new ShadowGenerator(1024, sun);
+      this.shadowGen.usePercentageCloserFiltering = true;
+      this.shadowGen.bias = 0.0005;
+      this.shadowGen.normalBias = 0.025;
+
+      this.glowLayer = new GlowLayer('glow', this.scene, { mainTextureFixedSize: 256 });
+      this.glowLayer.intensity = 0.45;
+    }
+
+    this.textures = createBabylonTextures(this.scene, this.isSoftwareGl);
+    this.engine.resize();
   }
 
   private buildCoastalCity(): void {
-    const refs = buildSculptedCoastalCity(this.scene, this.textures, !this.isSoftwareGl);
-    this.waterMesh = refs.waterMesh;
+    const refs = buildSculptedCoastalCity(this.scene, this.textures, this.shadowGen);
     this.yachts = refs.yachts;
     this.starterBeacons = refs.starterBeacons;
     this.activeBeaconMesh = refs.activeBeaconMesh;
@@ -384,11 +371,19 @@ export class SolaraViceEngine {
   }
 
   private initParticlePool(): void {
-    const geo = new THREE.BoxGeometry(0.42, 0.42, 0.42);
-    const mat = new THREE.MeshBasicMaterial({ color: 0xffffff });
-    this.particleInstanced = new THREE.InstancedMesh(geo, mat, MAX_PARTICLES);
-    this.particleInstanced.frustumCulled = false;
-    this.scene.add(this.particleInstanced);
+    this.particleMesh = MeshBuilder.CreateSphere(
+      'particleMaster',
+      { diameter: 0.45, segments: 6 },
+      this.scene,
+    );
+    const mat = new StandardMaterial('particleMat', this.scene);
+    mat.disableLighting = true;
+    mat.emissiveColor = Color3.White();
+    this.particleMesh.material = mat;
+    this.particleMesh.alwaysSelectAsActiveMesh = true;
+
+    this.particleMatrices = new Float32Array(MAX_PARTICLES * 16);
+    this.particleColors = new Float32Array(MAX_PARTICLES * 4);
 
     for (let i = 0; i < MAX_PARTICLES; i++) {
       this.particles.push({
@@ -402,16 +397,20 @@ export class SolaraViceEngine {
         life: 0,
         maxLife: 0.5,
         scale: 0,
-        color: new THREE.Color(0xffffff),
+        r: 1,
+        g: 1,
+        b: 1,
       });
-      _mat4.makeScale(0, 0, 0);
-      this.particleInstanced.setMatrixAt(i, _mat4);
-      this.particleInstanced.setColorAt(i, new THREE.Color(0xffffff));
+      Matrix.ScalingToRef(0, 0, 0, this._mat);
+      this._mat.copyToArray(this.particleMatrices, i * 16);
+      this.particleColors[i * 4 + 0] = 1;
+      this.particleColors[i * 4 + 1] = 1;
+      this.particleColors[i * 4 + 2] = 1;
+      this.particleColors[i * 4 + 3] = 1;
     }
-    this.particleInstanced.instanceMatrix.needsUpdate = true;
-    if (this.particleInstanced.instanceColor) {
-      this.particleInstanced.instanceColor.needsUpdate = true;
-    }
+
+    this.particleMesh.thinInstanceSetBuffer('matrix', this.particleMatrices, 16, false);
+    this.particleMesh.thinInstanceSetBuffer('color', this.particleColors, 4, false);
   }
 
   private spawnParticles(
@@ -424,6 +423,7 @@ export class SolaraViceEngine {
     scale = 0.65,
     maxLife = 0.45,
   ): void {
+    const c = hexToColor3(colorHex);
     for (let i = 0; i < count; i++) {
       const slot = this.particles[this.particleCursor];
       this.particleCursor = (this.particleCursor + 1) % MAX_PARTICLES;
@@ -439,7 +439,9 @@ export class SolaraViceEngine {
       slot.life = maxLife * (0.7 + Math.random() * 0.5);
       slot.maxLife = slot.life;
       slot.scale = scale * (0.75 + Math.random() * 0.5);
-      slot.color.setHex(colorHex);
+      slot.r = c.r;
+      slot.g = c.g;
+      slot.b = c.b;
     }
   }
 
@@ -452,8 +454,8 @@ export class SolaraViceEngine {
       p.life -= dt;
       if (p.life <= 0) {
         p.active = false;
-        _mat4.makeScale(0, 0, 0);
-        this.particleInstanced.setMatrixAt(i, _mat4);
+        Matrix.ScalingToRef(0, 0, 0, this._mat);
+        this._mat.copyToArray(this.particleMatrices, i * 16);
         continue;
       }
       p.vy -= 9.5 * dt;
@@ -461,31 +463,32 @@ export class SolaraViceEngine {
       p.y = Math.max(0.1, p.y + p.vy * dt);
       p.z += p.vz * dt;
       const s = p.scale * (p.life / p.maxLife);
-      _quat.identity();
-      _scale.set(s, s, s);
-      _mat4.compose(_v3A.set(p.x, p.y, p.z), _quat, _scale);
-      this.particleInstanced.setMatrixAt(i, _mat4);
-      this.particleInstanced.setColorAt(i, p.color);
+      this._scale.set(s, s, s);
+      this._v3A.set(p.x, p.y, p.z);
+      Matrix.ComposeToRef(this._scale, this._quat, this._v3A, this._mat);
+      this._mat.copyToArray(this.particleMatrices, i * 16);
+      this.particleColors[i * 4 + 0] = p.r;
+      this.particleColors[i * 4 + 1] = p.g;
+      this.particleColors[i * 4 + 2] = p.b;
+      this.particleColors[i * 4 + 3] = 1;
     }
     if (anyChanged) {
-      this.particleInstanced.instanceMatrix.needsUpdate = true;
-      if (this.particleInstanced.instanceColor) {
-        this.particleInstanced.instanceColor.needsUpdate = true;
-      }
+      this.particleMesh.thinInstanceBufferUpdated('matrix');
+      this.particleMesh.thinInstanceBufferUpdated('color');
     }
   }
 
   private clearVehicleRigs(): void {
     for (const rig of this.vehicleRigs.values()) {
-      this.scene.remove(rig.root);
+      rig.dispose();
     }
     this.vehicleRigs.clear();
     this.vehicles = [];
   }
 
   private clearDynamicProps(): void {
-    for (const mesh of this.propMeshes.values()) {
-      this.scene.remove(mesh);
+    for (const node of this.propMeshes.values()) {
+      node.dispose(false, true);
     }
     this.propMeshes.clear();
     this.hydrantPipeAnchors.clear();
@@ -551,15 +554,16 @@ export class SolaraViceEngine {
     };
 
     const rig = buildVehicleRig(
+      id,
       kind,
       color,
       spec.accentColor,
-      this.textures.contactShadowMap,
-      !this.isSoftwareGl,
+      this.textures,
+      this.scene,
+      this.shadowGen,
     );
     rig.root.position.set(x, 0, z);
     rig.root.rotation.y = heading;
-    this.scene.add(rig.root);
     this.vehicleRigs.set(id, rig);
     this.vehicles.push(state);
     return state;
@@ -569,18 +573,16 @@ export class SolaraViceEngine {
     this.clearVehicleRigs();
     this.clearDynamicProps();
     if (!this.playerRig) {
-      this.playerRig = buildCharacterRig(this.textures.contactShadowMap, !this.isSoftwareGl);
-      this.scene.add(this.playerRig.root);
+      this.playerRig = buildCharacterRig(this.textures, this.scene, this.shadowGen);
     }
 
-    // Spawn sculpted interactive 6-DOF street props (hydrants, cones, umbrellas, lamps, harbor barrels)
+    // Spawn real-world interactive 6-DOF dynamic street props
     this.dynamicProps = createInitialDynamicProps();
     for (const prop of this.dynamicProps) {
-      const mesh = buildDynamicPropMesh(prop.kind, prop.color, !this.isSoftwareGl);
-      mesh.position.set(prop.x, prop.y, prop.z);
-      mesh.rotation.set(prop.rx, prop.ry, prop.rz);
-      this.scene.add(mesh);
-      this.propMeshes.set(prop.id, mesh);
+      const node = buildDynamicPropMesh(prop.id, prop.kind, prop.color, this.scene, this.shadowGen);
+      node.position.set(prop.x, prop.y, prop.z);
+      node.rotation.set(prop.rx, prop.ry, prop.rz);
+      this.propMeshes.set(prop.id, node);
       if (prop.kind === 'hydrant') {
         this.hydrantPipeAnchors.set(prop.id, { x: prop.x, z: prop.z });
       }
@@ -627,14 +629,14 @@ export class SolaraViceEngine {
     this.bannerTimer = 0;
     this.policeCounter = 0;
 
-    // 1. Player's Hero Car parked right beside them on the sunlit avenue
+    // 1. Player's Hero Car parked right beside them
     this.addVehicle('hero_car', spawn.carKind, spawn.carX, spawn.carZ, spawn.carHeading);
 
-    // 2. Parked bonus exotic cars across other districts so the player can steal any ride!
+    // 2. Parked bonus exotic cars across districts
     this.addVehicle('parked_muscle', 'muscle', 3.6, -24, Math.PI, { color: 0x2ec4b6 });
     this.addVehicle('parked_gt', 'supercar', -54.5, 16, 0, { color: 0xffbe0b });
 
-    // 3. Ambient Coastal Traffic Cruisers patrolling the avenues
+    // 3. Ambient Coastal Traffic Cruisers
     const trafficDefs: Array<{
       kind: VehicleKind;
       x: number;
@@ -645,13 +647,13 @@ export class SolaraViceEngine {
       coord: number;
       color: number;
     }> = [
-      { kind: 'sedan', x: 54.6, z: -38, heading: 0, axis: 'z', dir: 1, coord: 54.6, color: 0xf4a261 },
-      { kind: 'muscle', x: 61.4, z: 12, heading: Math.PI, axis: 'z', dir: -1, coord: 61.4, color: 0x38bdf8 },
-      { kind: 'sedan', x: -3.4, z: -48, heading: 0, axis: 'z', dir: 1, coord: -3.4, color: 0xe76f51 },
-      { kind: 'sedan', x: 3.4, z: 42, heading: Math.PI, axis: 'z', dir: -1, coord: 3.4, color: 0xa855f7 },
-      { kind: 'muscle', x: -30, z: -54.6, heading: Math.PI / 2, axis: 'x', dir: 1, coord: -54.6, color: 0xfbbf24 },
-      { kind: 'sedan', x: 24, z: 3.4, heading: -Math.PI / 2, axis: 'x', dir: -1, coord: 3.4, color: 0x10b981 },
-      { kind: 'sedan', x: -61.4, z: 22, heading: Math.PI, axis: 'z', dir: -1, coord: -61.4, color: 0xfb7185 },
+      { kind: 'sedan', x: 54.6, z: -38, heading: 0, axis: 'z', dir: 1, coord: 54.6, color: 0xd97706 },
+      { kind: 'muscle', x: 61.4, z: 12, heading: Math.PI, axis: 'z', dir: -1, coord: 61.4, color: 0x0284c7 },
+      { kind: 'sedan', x: -3.4, z: -48, heading: 0, axis: 'z', dir: 1, coord: -3.4, color: 0xc2410c },
+      { kind: 'sedan', x: 3.4, z: 42, heading: Math.PI, axis: 'z', dir: -1, coord: 3.4, color: 0x6d28d9 },
+      { kind: 'muscle', x: -30, z: -54.6, heading: Math.PI / 2, axis: 'x', dir: 1, coord: -54.6, color: 0xd97706 },
+      { kind: 'sedan', x: 24, z: 3.4, heading: -Math.PI / 2, axis: 'x', dir: -1, coord: 3.4, color: 0x059669 },
+      { kind: 'sedan', x: -61.4, z: 22, heading: Math.PI, axis: 'z', dir: -1, coord: -61.4, color: 0xbe123c },
     ];
 
     trafficDefs.forEach((td, i) => {
@@ -679,15 +681,10 @@ export class SolaraViceEngine {
 
   private handleResize = (): void => {
     if (this.disposed) return;
-    const w = Math.max(1, this.container.clientWidth || window.innerWidth);
-    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
-    this.camera.aspect = w / h;
-    this.camera.updateProjectionMatrix();
-    this.renderer.setSize(w, h);
+    this.engine.resize();
   };
 
   private handleWindowBlur = (): void => {
-    // Clear all held keys on blur so inputs never stick (without opening pause modal)
     this.heldKeys.clear();
     this.justPressed.clear();
   };
@@ -701,21 +698,10 @@ export class SolaraViceEngine {
 
   private handleKeyDown = (e: KeyboardEvent): void => {
     const code = e.code;
-    if (
-      [
-        'ArrowUp',
-        'ArrowDown',
-        'ArrowLeft',
-        'ArrowRight',
-        'Space',
-      ].includes(code)
-    ) {
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)) {
       e.preventDefault();
     }
-
-    if (!e.repeat) {
-      this.justPressed.add(code);
-    }
+    if (!e.repeat) this.justPressed.add(code);
     this.heldKeys.add(code);
 
     if (this.phase === 'title') {
@@ -794,7 +780,6 @@ export class SolaraViceEngine {
   private handleEnterExitVehicle(): void {
     const current = this.getPlayerVehicle();
     if (current) {
-      // Exit vehicle to left side door
       const leftX = Math.cos(current.heading) * 2.1;
       const leftZ = -Math.sin(current.heading) * 2.1;
       this.player.inVehicleId = null;
@@ -809,7 +794,6 @@ export class SolaraViceEngine {
       return;
     }
 
-    // Find nearest drivable vehicle within 6.8m
     let best: VehicleState | null = null;
     let bestDist = 6.8;
     for (const v of this.vehicles) {
@@ -858,33 +842,22 @@ export class SolaraViceEngine {
     const desired = getDesiredPoliceComposition(this.wanted.stars);
     const activePolice = this.vehicles.filter((v) => v.isPolice);
 
-    // Despawn excess police if stars dropped to 0
     if (desired.length === 0 && activePolice.length > 0) {
       for (const cop of activePolice) {
-        const rig = this.vehicleRigs.get(cop.id);
-        if (rig) this.scene.remove(rig.root);
+        this.vehicleRigs.get(cop.id)?.dispose();
         this.vehicleRigs.delete(cop.id);
       }
       this.vehicles = this.vehicles.filter((v) => !v.isPolice);
       return;
     }
 
-    // Spawn missing archetypes at distant road avenues (never popping in right on top of player)
     const pos = this.getPlayerPosition();
-    const existingCounts: Record<PoliceArchetype, number> = {
-      patrol: 0,
-      interceptor: 0,
-      enforcer: 0,
-    };
+    const existingCounts: Record<PoliceArchetype, number> = { patrol: 0, interceptor: 0, enforcer: 0 };
     for (const cop of activePolice) {
       if (cop.policeArchetype) existingCounts[cop.policeArchetype] += 1;
     }
 
-    const desiredCounts: Record<PoliceArchetype, number> = {
-      patrol: 0,
-      interceptor: 0,
-      enforcer: 0,
-    };
+    const desiredCounts: Record<PoliceArchetype, number> = { patrol: 0, interceptor: 0, enforcer: 0 };
     for (const arch of desired) desiredCounts[arch] += 1;
 
     const spawnCandidates: Array<[number, number, number]> = [
@@ -917,7 +890,7 @@ export class SolaraViceEngine {
   private triggerDefeat(reason: RunStats['reason']): void {
     if (this.pendingDefeatReason) return;
     this.pendingDefeatReason = reason;
-    this.defeatDelayTimer = 0.55; // Brief dramatic slow-mo beat before modal
+    this.defeatDelayTimer = 0.55;
     this.trauma = 0.9;
     this.audio.playGameOver();
     this.showBanner(
@@ -931,18 +904,17 @@ export class SolaraViceEngine {
     const dt = Math.min(rawDt, 0.05);
     this.elapsed += dt;
 
-    // Gentle ocean wave shimmer & moored marina yacht wave bobbing
-    if (this.textures?.waterMap) {
-      this.textures.waterMap.offset.x = (this.elapsed * 0.025) % 1;
-      this.textures.waterMap.offset.y = (this.elapsed * 0.014) % 1;
+    // Animate ocean wave normal ripples & bob moored luxury yachts
+    if (this.textures?.waterNormal) {
+      this.textures.waterNormal.uOffset = (this.elapsed * 0.03) % 1;
+      this.textures.waterNormal.vOffset = (this.elapsed * 0.018) % 1;
     }
     for (const yacht of this.yachts) {
-      yacht.group.position.y = yacht.baseY + Math.sin(this.elapsed * 1.45 + yacht.phase) * 0.14;
-      yacht.group.rotation.z = Math.sin(this.elapsed * 1.1 + yacht.phase) * 0.045;
-      yacht.group.rotation.x = Math.cos(this.elapsed * 0.9 + yacht.phase) * 0.025;
+      yacht.node.position.y = yacht.baseY + Math.sin(this.elapsed * 1.45 + yacht.phase) * 0.14;
+      yacht.node.rotation.z = Math.sin(this.elapsed * 1.1 + yacht.phase) * 0.045;
+      yacht.node.rotation.x = Math.cos(this.elapsed * 0.9 + yacht.phase) * 0.025;
     }
 
-    // Banner decay
     if (this.bannerTimer > 0) {
       this.bannerTimer = Math.max(0, this.bannerTimer - dt);
       if (this.bannerTimer === 0) {
@@ -951,10 +923,8 @@ export class SolaraViceEngine {
       }
     }
 
-    // Decaying camera shake trauma
     this.trauma = Math.max(0, this.trauma - 1.8 * dt);
 
-    // Title Screen: live coastal helicopter flyover + ambient traffic motion
     if (this.phase === 'title') {
       this.stepAmbientTraffic(dt);
       this.updateParticles(dt);
@@ -969,7 +939,6 @@ export class SolaraViceEngine {
       return;
     }
 
-    // Handle defeat slow-mo beat before freezing run snapshot
     if (this.pendingDefeatReason) {
       this.defeatDelayTimer -= dt;
       this.updateParticles(dt * 0.35);
@@ -993,7 +962,6 @@ export class SolaraViceEngine {
       return;
     }
 
-    // Hitstop freeze frame on heavy crashes / stunt landings (camera shake + particles still tick!)
     if (this.hitstopTimer > 0) {
       this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
       this.updateParticles(dt);
@@ -1004,7 +972,6 @@ export class SolaraViceEngine {
 
     this.runElapsed += dt;
 
-    // Edge-triggered player actions
     if (this.justPressed.has('KeyF')) {
       this.handleEnterExitVehicle();
     }
@@ -1034,13 +1001,11 @@ export class SolaraViceEngine {
         STUNT_RAMPS,
       );
 
-      // Keep player synced inside vehicle
       this.player.x = playerVeh.x;
       this.player.y = playerVeh.y;
       this.player.z = playerVeh.z;
       this.player.heading = playerVeh.heading;
 
-      // Drift smoke & nitro particles
       if (playerVeh.drifting && Math.random() < 0.7) {
         this.spawnParticles(playerVeh.x, playerVeh.y + 0.25, playerVeh.z, 2, 0xe2e8f0, 2.2, 0.55, 0.45);
       }
@@ -1090,7 +1055,6 @@ export class SolaraViceEngine {
       const jumpHeld = this.heldKeys.has('Space');
       const jumpJustPressed = this.justPressed.has('Space');
 
-      // Rotate camera gently with Q/E or follow player heading when strafing
       const footRes = stepOnFootPhysics(
         this.player,
         { forward, right, sprint, jumpHeld, jumpJustPressed },
@@ -1108,7 +1072,7 @@ export class SolaraViceEngine {
       }
     }
 
-    // 2. Step Ambient Traffic & Police AI (with Attack Token Pool <= 3 concurrent rammers)
+    // 2. Step Ambient Traffic & Police AI
     const pPos = this.getPlayerPosition();
     this.syncPoliceSquad();
 
@@ -1124,43 +1088,27 @@ export class SolaraViceEngine {
 
         const canTakeToken = activeAttackTokens < MAX_CONCURRENT_POLICE_RAMMERS;
         const prevTele = v.telegraphTimer;
-        const ai = computePoliceDriveInput(
-          v,
-          pPos.x,
-          pPos.z,
-          pPos.vx,
-          pPos.vz,
-          dt,
-          canTakeToken,
-        );
-        if (ai.wantsAttackToken && canTakeToken) {
-          activeAttackTokens += 1;
-        }
-        if (prevTele <= 0 && v.telegraphTimer > 0) {
-          this.audio.playTelegraphHorn();
-        }
+        const ai = computePoliceDriveInput(v, pPos.x, pPos.z, pPos.vx, pPos.vz, dt, canTakeToken);
+        if (ai.wantsAttackToken && canTakeToken) activeAttackTokens += 1;
+        if (prevTele <= 0 && v.telegraphTimer > 0) this.audio.playTelegraphHorn();
+
         stepVehiclePhysics(v, ai.input, dt, CITY_BUILDINGS, STUNT_RAMPS);
 
-        // If player is on foot and gets rammed/pinned by police
         if (!playerVeh && distToPlayer < 2.8 && v.speed > 4) {
           this.player.health = Math.max(0, this.player.health - 22);
           this.player.hitFlashTimer = 0.12;
           this.trauma = Math.min(1, this.trauma + 0.5);
           this.audio.playImpact(18);
-          // Knock player away from bumper
           const pushAngle = Math.atan2(this.player.x - v.x, this.player.z - v.z);
           this.player.vx = Math.sin(pushAngle) * 11;
           this.player.vz = Math.cos(pushAngle) * 11;
           this.player.vy = 5.2;
           this.player.grounded = false;
-          if (this.player.health <= 0) {
-            this.triggerDefeat('busted');
-          }
+          if (this.player.health <= 0) this.triggerDefeat('busted');
         }
       } else if (v.laneAxis) {
         this.stepSingleTrafficVehicle(v, dt);
       } else {
-        // Parked vehicle coasts to rest
         stepVehiclePhysics(
           v,
           { throttle: 0, steer: 0, handbrake: true, nitro: false },
@@ -1171,7 +1119,7 @@ export class SolaraViceEngine {
       }
     }
 
-    // 3. Vehicle-to-Vehicle Collisions
+    // 3. Mass-Weighted Vehicle Collisions
     for (let i = 0; i < this.vehicles.length; i++) {
       for (let j = i + 1; j < this.vehicles.length; j++) {
         const a = this.vehicles[i];
@@ -1194,7 +1142,6 @@ export class SolaraViceEngine {
               0.42,
               0.45,
             );
-            // Crashing into traffic or police raises Wanted heat!
             const heatGain = a.isPolice || b.isPolice ? 65 : 35;
             const starUp = addWantedHeat(this.wanted, heatGain);
             if (starUp) {
@@ -1209,7 +1156,7 @@ export class SolaraViceEngine {
       }
     }
 
-    // 3b. Full 6-DOF Dynamic Street Prop Physics (hydrants, cones, umbrellas, lamps, barrels)
+    // 3b. Full 6-DOF Dynamic Street Prop Physics
     const propImpacts = stepDynamicProps(
       this.dynamicProps,
       this.vehicles,
@@ -1237,7 +1184,7 @@ export class SolaraViceEngine {
       }
     }
 
-    // Bursting fire hydrant geyser water fountain particles
+    // Hydrant bursting water geyser fountain particles
     for (const prop of this.dynamicProps) {
       if (prop.kind === 'hydrant' && prop.sprayTimer > 0 && Math.random() < 0.85) {
         const anchor = this.hydrantPipeAnchors.get(prop.id) ?? { x: prop.x, z: prop.z };
@@ -1253,7 +1200,10 @@ export class SolaraViceEngine {
         slot.life = 0.72;
         slot.maxLife = 0.72;
         slot.scale = 0.44 + Math.random() * 0.25;
-        slot.color.setHex(Math.random() < 0.5 ? 0x7dd3fc : 0xe0f2fe);
+        const c = hexToColor3(Math.random() < 0.5 ? 0x7dd3fc : 0xe0f2fe);
+        slot.r = c.r;
+        slot.g = c.g;
+        slot.b = c.b;
       }
     }
 
@@ -1275,7 +1225,7 @@ export class SolaraViceEngine {
         playerVeh.health = playerVeh.maxHealth;
         playerVeh.nitro = 100;
         const rig = this.vehicleRigs.get(playerVeh.id);
-        rig?.paintMaterial.color.setHex(newColor);
+        if (rig) rig.paintMaterial.albedoColor = hexToColor3(newColor);
         this.audio.playPaySpray();
         this.spawnParticles(playerVeh.x, 1.4, playerVeh.z, 24, 0x22d3ee, 6.5, 0.55, 0.65);
         this.showBanner('PAY & SPRAY COMPLETE', 'Vehicle repaired · Wanted heat cleared', 2.8);
@@ -1284,19 +1234,11 @@ export class SolaraViceEngine {
 
     // 5. Mission Progression & Contextual Prompts
     if (this.mission?.active) {
-      const mRes = stepMissionProgress(
-        this.mission,
-        pPos.x,
-        pPos.z,
-        dt,
-        landedStuntThisFrame,
-      );
+      const mRes = stepMissionProgress(this.mission, pPos.x, pPos.z, dt, landedStuntThisFrame);
       if (mRes.checkpointHit && !mRes.completed) {
         this.addCash(350);
         this.spawnParticles(pPos.x, 1.5, pPos.z, 14, 0xffd166, 7, 0.45, 0.45);
-        if (this.mission.type === 'contraband_drop') {
-          addWantedHeat(this.wanted, 70);
-        }
+        if (this.mission.type === 'contraband_drop') addWantedHeat(this.wanted, 70);
       }
       if (mRes.completed) {
         this.missionsCompleted += 1;
@@ -1314,7 +1256,6 @@ export class SolaraViceEngine {
       }
     }
 
-    // Update contextual prompt
     this.interactPrompt = null;
     if (!playerVeh) {
       let nearestCar: VehicleState | null = null;
@@ -1326,9 +1267,7 @@ export class SolaraViceEngine {
           nearestCar = v;
         }
       }
-      if (nearestCar) {
-        this.interactPrompt = `Press F to enter ${nearestCar.name}`;
-      }
+      if (nearestCar) this.interactPrompt = `Press F to enter ${nearestCar.name}`;
     }
     if (!this.interactPrompt && !this.mission?.active) {
       for (const starter of MISSION_STARTERS) {
@@ -1339,7 +1278,7 @@ export class SolaraViceEngine {
       }
     }
 
-    // 6. Audio, Particles, Visual Meshes, Camera, Radar & Throttled HUD Emit
+    // 6. Audio, Particles, Visual Sync, Camera, Radar & Throttled HUD Emit
     const nitroHeld =
       Boolean(playerVeh) &&
       (this.heldKeys.has('ShiftLeft') || this.heldKeys.has('ShiftRight')) &&
@@ -1393,15 +1332,8 @@ export class SolaraViceEngine {
 
     const throttle = v.speed < cruiseSpeed ? 0.55 : 0.1;
     const steer = Math.max(-1, Math.min(1, diff * 1.8));
-    stepVehiclePhysics(
-      v,
-      { throttle, steer, handbrake: false, nitro: false },
-      dt,
-      CITY_BUILDINGS,
-      [],
-    );
+    stepVehiclePhysics(v, { throttle, steer, handbrake: false, nitro: false }, dt, CITY_BUILDINGS, []);
 
-    // Loop cleanly around the coastal avenue bounds
     if (v.laneAxis === 'z') {
       if (v.z > 68 && v.laneDir === 1) v.z = -68;
       if (v.z < -68 && v.laneDir === -1) v.z = 68;
@@ -1418,7 +1350,7 @@ export class SolaraViceEngine {
       (this.heldKeys.has('ShiftLeft') || this.heldKeys.has('ShiftRight')) &&
       (this.heldKeys.has('KeyW') || this.heldKeys.has('ArrowUp'));
 
-    // Sync all vehicle rigs (including 4-corner spring-damper heave, pitch, roll & wheel travel!)
+    // Sync all lofted Blender-grade vehicle rigs + 4-corner spring-damper suspension
     for (const v of this.vehicles) {
       const rig = this.vehicleRigs.get(v.id);
       if (!rig) continue;
@@ -1440,56 +1372,46 @@ export class SolaraViceEngine {
 
       const showNitro = v.id === this.player.inVehicleId && nitroHeld && v.nitro > 2;
       for (const flame of rig.nitroFlames) {
-        flame.visible = showNitro;
+        flame.isVisible = showNitro;
         if (showNitro) {
-          flame.scale.set(1, 1, 0.8 + Math.random() * 0.55);
+          flame.scaling.set(1, 0.8 + Math.random() * 0.55, 1);
         }
       }
 
-      // Hit flash emissive feedback
       if (v.hitFlashTimer > 0) {
         v.hitFlashTimer = Math.max(0, v.hitFlashTimer - dt);
-        rig.paintMaterial.emissive.setHex(0xffffff);
-        rig.paintMaterial.emissiveIntensity = 0.7;
+        rig.paintMaterial.emissiveColor = Color3.White();
+        rig.paintMaterial.emissiveIntensity = 0.65;
       } else {
-        rig.paintMaterial.emissive.setHex(0x000000);
+        rig.paintMaterial.emissiveColor = Color3.Black();
         rig.paintMaterial.emissiveIntensity = 0;
       }
 
-      // Police flashing lightbar
       if (rig.sirenRed && rig.sirenBlue) {
-        rig.sirenRed.emissiveIntensity = sirenPhase ? 3.2 : 0.25;
-        rig.sirenBlue.emissiveIntensity = sirenPhase ? 0.25 : 3.2;
+        rig.sirenRed.emissiveIntensity = sirenPhase ? 3.2 : 0.2;
+        rig.sirenBlue.emissiveIntensity = sirenPhase ? 0.2 : 3.2;
       }
 
-      // Enforcer heavy ram windup telegraph bar
       if (rig.telegraphMat) {
-        if (v.telegraphTimer > 0) {
-          rig.telegraphMat.emissiveIntensity = 3.6;
-        } else {
-          rig.telegraphMat.emissiveIntensity = 0.35;
-        }
+        rig.telegraphMat.emissiveIntensity = v.telegraphTimer > 0 ? 3.6 : 0.35;
       }
     }
 
-    // Sync 6-DOF dynamic street prop meshes
+    // Sync 6-DOF dynamic street props
     for (const prop of this.dynamicProps) {
-      const mesh = this.propMeshes.get(prop.id);
-      if (!mesh) continue;
-      mesh.position.set(prop.x, prop.y, prop.z);
-      mesh.rotation.set(prop.rx, prop.ry, prop.rz);
+      const node = this.propMeshes.get(prop.id);
+      if (!node) continue;
+      node.position.set(prop.x, prop.y, prop.z);
+      node.rotation.set(prop.rx, prop.ry, prop.rz);
     }
 
-    // Sync sculpted 2-segment organic protagonist rig (hip/knee/shoulder/elbow stride + sprint lean)
-    this.playerRig.root.visible = this.player.inVehicleId === null;
-    if (this.playerRig.root.visible) {
+    // Sync realistic articulated protagonist rig
+    const playerVisible = this.player.inVehicleId === null;
+    this.playerRig.root.setEnabled(playerVisible);
+    if (playerVisible) {
       this.playerRig.root.position.set(this.player.x, this.player.y, this.player.z);
       this.playerRig.root.rotation.y = this.player.heading;
-      this.playerRig.body.scale.set(
-        this.player.squashX,
-        this.player.squashY,
-        this.player.squashX,
-      );
+      this.playerRig.body.scaling.set(this.player.squashX, this.player.squashY, this.player.squashX);
 
       const moveSpeed = Math.hypot(this.player.vx, this.player.vz);
       const moving = moveSpeed > 0.35;
@@ -1497,8 +1419,8 @@ export class SolaraViceEngine {
       this.playerRig.torsoGroup.rotation.x = moving ? Math.min(0.22, moveSpeed * 0.018) : 0;
       this.playerRig.leftArm.rotation.x = swing;
       this.playerRig.rightArm.rotation.x = -swing;
-      this.playerRig.leftForearm.rotation.x = moving ? -0.35 - Math.max(0, swing * 0.65) : -0.15;
-      this.playerRig.rightForearm.rotation.x = moving ? -0.35 - Math.max(0, -swing * 0.65) : -0.15;
+      this.playerRig.leftForearm.rotation.x = moving ? -0.35 - Math.max(0, swing * 0.65) : -0.14;
+      this.playerRig.rightForearm.rotation.x = moving ? -0.35 - Math.max(0, -swing * 0.65) : -0.14;
       this.playerRig.leftLeg.rotation.x = -swing;
       this.playerRig.rightLeg.rotation.x = swing;
       this.playerRig.leftCalf.rotation.x = moving ? Math.max(0, swing * 1.05) : 0;
@@ -1506,40 +1428,41 @@ export class SolaraViceEngine {
 
       if (this.player.hitFlashTimer > 0) {
         this.player.hitFlashTimer = Math.max(0, this.player.hitFlashTimer - dt);
-        this.playerRig.torsoMat.emissive.setHex(0xff3344);
-        this.playerRig.torsoMat.emissiveIntensity = 1.1;
+        this.playerRig.torsoMat.emissiveColor = new Color3(1, 0.2, 0.25);
+        this.playerRig.torsoMat.emissiveIntensity = 1.0;
       } else {
-        this.playerRig.torsoMat.emissive.setHex(0x000000);
+        this.playerRig.torsoMat.emissiveColor = Color3.Black();
         this.playerRig.torsoMat.emissiveIntensity = 0;
       }
     }
 
-    // Sync Mission Beacons
+    // Sync mission starter & active checkpoint beacons
     const hasMission = Boolean(this.mission?.active);
     this.starterBeacons.forEach((beam, idx) => {
-      beam.visible = !hasMission;
-      beam.scale.x = 1 + Math.sin(this.elapsed * 3 + idx) * 0.1;
-      beam.scale.z = beam.scale.x;
+      beam.isVisible = !hasMission;
+      const s = 1 + Math.sin(this.elapsed * 3 + idx) * 0.1;
+      beam.scaling.x = s;
+      beam.scaling.z = s;
     });
 
     if (this.mission?.active) {
       const target = this.mission.checkpoints[this.mission.currentIndex] ?? this.mission.checkpoints[0];
       if (target) {
-        this.activeBeaconMesh.visible = true;
+        this.activeBeaconMesh.isVisible = true;
         this.activeBeaconMesh.position.set(target.x, 14, target.z);
-        this.activeBeaconRing.visible = true;
+        this.activeBeaconRing.isVisible = true;
         this.activeBeaconRing.position.set(target.x, 0.14, target.z);
         const pulse = 1 + Math.sin(this.elapsed * 5) * 0.12;
-        this.activeBeaconRing.scale.set(pulse, pulse, 1);
+        this.activeBeaconRing.scaling.x = pulse;
+        this.activeBeaconRing.scaling.z = pulse;
       }
     } else {
-      this.activeBeaconMesh.visible = false;
-      this.activeBeaconRing.visible = false;
+      this.activeBeaconMesh.isVisible = false;
+      this.activeBeaconRing.isVisible = false;
     }
   }
 
   private updateTitleCamera(): void {
-    // Golden-hour sweeping coastal helicopter orbit framing Ocean Drive, skyline & turquoise ocean
     const t = this.elapsed * 0.11;
     const radius = 56;
     const focusX = 32;
@@ -1549,37 +1472,30 @@ export class SolaraViceEngine {
       20 + Math.sin(t * 1.4) * 4.5,
       focusZ + Math.sin(t) * radius,
     );
-    this.camera.lookAt(focusX - 18, 8, focusZ - 14);
+    this._v3B.set(focusX - 18, 8, focusZ - 14);
+    this.camera.setTarget(this._v3B);
   }
 
   private snapCameraToGameplay(): void {
     const pos = this.getPlayerPosition();
     const backX = -Math.sin(pos.heading) * 9.5;
     const backZ = -Math.cos(pos.heading) * 9.5;
-    this.camera.position.set(pos.x + backX, pos.y + 4.4, pos.z + backZ);
-    this.camera.lookAt(
+    this.camera.position.set(pos.x + backX, pos.y + 4.2, pos.z + backZ);
+    this._v3B.set(
       pos.x + Math.sin(pos.heading) * 14,
-      pos.y + 2.2,
+      pos.y + 2.0,
       pos.z + Math.cos(pos.heading) * 14,
     );
-    this.camera.fov = 60;
-    this.camera.updateProjectionMatrix();
+    this.camera.setTarget(this._v3B);
+    this.camera.fov = (60 * Math.PI) / 180;
   }
 
   private updateGameplayCamera(dt: number): void {
     const veh = this.getPlayerVehicle();
     const pos = this.getPlayerPosition();
 
-    const dist = veh
-      ? this.cameraMode === 'cinematic'
-        ? 11.2
-        : 8.8
-      : 6.2;
-    const height = veh
-      ? this.cameraMode === 'cinematic'
-        ? 3.1
-        : 3.9
-      : 2.9;
+    const dist = veh ? (this.cameraMode === 'cinematic' ? 11.2 : 8.6) : 6.0;
+    const height = veh ? (this.cameraMode === 'cinematic' ? 3.0 : 3.7) : 2.8;
 
     const targetYaw = veh ? veh.heading + Math.PI : this.cameraYaw;
     const followYaw = veh ? veh.heading : this.cameraYaw - Math.PI;
@@ -1595,28 +1511,25 @@ export class SolaraViceEngine {
     const desiredY = pos.y + height + (veh?.airborne ? 1.4 : 0);
 
     const k = 1 - Math.exp(-7.5 * dt);
-    _v3A.set(desiredX, desiredY, desiredZ);
-    this.camera.position.lerp(_v3A, k);
+    this._v3A.set(desiredX, desiredY, desiredZ);
+    Vector3.LerpToRef(this.camera.position, this._v3A, k, this.camera.position);
 
-    // Trauma-squared impact camera shake
     const shake = this.trauma * this.trauma * 0.65;
     if (shake > 0.005) {
       this.camera.position.x += (Math.random() - 0.5) * shake;
       this.camera.position.y += (Math.random() - 0.5) * shake;
     }
 
-    // Dynamic FOV kick at high speed / nitro
     const speedRatio = veh ? Math.min(1, veh.speed / 44) : 0;
-    const targetFov = 60 + speedRatio * 14;
+    const targetFov = ((60 + speedRatio * 14) * Math.PI) / 180;
     this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-6 * dt));
-    this.camera.updateProjectionMatrix();
 
-    _v3B.set(
+    this._v3B.set(
       pos.x + Math.sin(followYaw) * (veh ? 11 : 6),
-      pos.y + (veh ? 1.5 : 1.7),
+      pos.y + (veh ? 1.45 : 1.65),
       pos.z + Math.cos(followYaw) * (veh ? 11 : 6),
     );
-    this.camera.lookAt(_v3B);
+    this.camera.setTarget(this._v3B);
   }
 
   private drawRadar(): void {
@@ -1628,13 +1541,11 @@ export class SolaraViceEngine {
     const h = canvas.height;
     const cx = w / 2;
     const cy = h / 2;
-    const scale = 0.85; // pixels per world meter
+    const scale = 0.85;
 
     const pos = this.getPlayerPosition();
-
     ctx.clearRect(0, 0, w, h);
 
-    // Ocean backdrop
     ctx.fillStyle = '#0d2638';
     ctx.fillRect(0, 0, w, h);
 
@@ -1644,7 +1555,6 @@ export class SolaraViceEngine {
     const toX = (wx: number) => (wx - pos.x) * scale;
     const toY = (wz: number) => (wz - pos.z) * scale;
 
-    // Island land footprint
     ctx.fillStyle = '#1b202e';
     ctx.fillRect(
       toX(ISLAND_MIN_X),
@@ -1653,11 +1563,9 @@ export class SolaraViceEngine {
       (ISLAND_MAX_Z - ISLAND_MIN_Z) * scale,
     );
 
-    // Sandy beach strip on east edge
     ctx.fillStyle = '#5a4b38';
     ctx.fillRect(toX(72), toY(ISLAND_MIN_Z), 24 * scale, (ISLAND_MAX_Z - ISLAND_MIN_Z) * scale);
 
-    // Road avenues
     ctx.fillStyle = '#475166';
     for (const rx of ROAD_X_CENTERS) {
       ctx.fillRect(toX(rx - ROAD_WIDTH / 2), toY(-74), ROAD_WIDTH * scale, 148 * scale);
@@ -1666,19 +1574,15 @@ export class SolaraViceEngine {
       ctx.fillRect(toX(-74), toY(rz - ROAD_WIDTH / 2), 148 * scale, ROAD_WIDTH * scale);
     }
 
-    // Pay & Spray cyan marker
     ctx.fillStyle = '#22d3ee';
     ctx.beginPath();
     ctx.arc(toX(PAY_SPRAY_ZONE.x), toY(PAY_SPRAY_ZONE.z), 4.5, 0, Math.PI * 2);
     ctx.fill();
 
-    // Mission starter beacons or active checkpoint
     const entities: RadarEntity[] = [];
     if (this.mission?.active) {
       const target = this.mission.checkpoints[this.mission.currentIndex];
-      if (target) {
-        entities.push({ x: target.x, z: target.z, kind: 'checkpoint' });
-      }
+      if (target) entities.push({ x: target.x, z: target.z, kind: 'checkpoint' });
     } else {
       for (const ms of MISSION_STARTERS) {
         entities.push({ x: ms.x, z: ms.z, kind: 'mission_start' });
@@ -1700,7 +1604,6 @@ export class SolaraViceEngine {
       const ex = toX(e.x);
       const ey = toY(e.z);
       if (e.kind === 'checkpoint') {
-        // Clamp active mission blip to radar edge so player always knows where to go!
         const r = Math.hypot(ex, ey);
         const maxR = cx - 9;
         const px = r > maxR ? (ex / r) * maxR : ex;
@@ -1729,7 +1632,6 @@ export class SolaraViceEngine {
       }
     }
 
-    // Player heading triangle at radar center
     ctx.rotate(-pos.heading + Math.PI);
     ctx.fillStyle = '#fff8f0';
     ctx.strokeStyle = '#0f172a';
@@ -1795,20 +1697,20 @@ export class SolaraViceEngine {
   }
 
   /**
-   * Software-WebGL-safe afterDraw pacing (per threejs/SKILL.md): waits for SwiftShader
-   * commands to complete and pauses 80ms so headless Chromium never starves the main thread.
+   * Software-WebGL-safe afterDraw pacing: waits for SwiftShader WebGL2 commands to finish
+   * and pauses 80ms so headless Chromium never starves the main thread.
    */
   private afterDraw(cb: () => void): void {
-    const gl = this.renderer.getContext() as WebGL2RenderingContext;
-    const sync = gl.fenceSync?.(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-    gl.flush();
+    const gl = this.engine._gl as WebGL2RenderingContext | null;
+    const sync = gl?.fenceSync?.(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl?.flush();
     const poll = () => {
       if (this.disposed) return;
-      const state = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
-      if (state === gl.UNSIGNALED) {
+      const state = sync && gl ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl?.SIGNALED ?? 0;
+      if (gl && sync && state === gl.UNSIGNALED) {
         this.frameId = window.setTimeout(poll, 5);
       } else {
-        if (sync) gl.deleteSync(sync);
+        if (sync && gl) gl.deleteSync(sync);
         this.frameId = window.setTimeout(cb, 80);
       }
     };
@@ -1822,7 +1724,7 @@ export class SolaraViceEngine {
     this.lastPerfTime = now;
 
     this.stepSimulation(rawDt);
-    this.renderer.render(this.scene, this.camera);
+    this.scene.render();
 
     if (this.isSoftwareGl) {
       this.afterDraw(this.loop);
@@ -1845,9 +1747,12 @@ export class SolaraViceEngine {
 
     this.audio.dispose();
     this.textures.dispose();
-    this.renderer.dispose();
-    if (this.renderer.domElement.parentNode === this.container) {
-      this.container.removeChild(this.renderer.domElement);
+    this.glowLayer?.dispose();
+    this.shadowGen?.dispose();
+    this.scene.dispose();
+    this.engine.dispose();
+    if (this.canvas.parentNode === this.container) {
+      this.container.removeChild(this.canvas);
     }
   }
 }
