@@ -1,0 +1,6 @@
+{
+  "name": "Solara Vice",
+  "description": "An open-world coastal driving and action game set across sun-drenched Ocean Drive, Downtown, and Marina Pier.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
