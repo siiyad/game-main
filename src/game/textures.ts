@@ -5,13 +5,20 @@ import {
   Texture,
 } from '@babylonjs/core';
 
+import sunsetSkyUrl from '../assets/images/sunset_sky_panorama_1796390341018.jpg';
+import asphaltUrl from '../assets/images/real_asphalt_texture_1796390353637.jpg';
+import artDecoFacadeUrl from '../assets/images/real_art_deco_facade_1796390345509.jpg';
+import glassSkyscraperUrl from '../assets/images/real_glass_skyscraper_1796390342397.jpg';
+import beachSandUrl from '../assets/images/real_beach_sand_1796390344975.jpg';
+import travertinePavingUrl from '../assets/images/real_travertine_paving_1796390346045.jpg';
+
 export const ASSET_URLS = {
-  sunsetSky: '/src/assets/images/sunset_sky_panorama_1796390341018.jpg',
-  asphalt: '/src/assets/images/real_asphalt_texture_1796390353637.jpg',
-  artDecoFacade: '/src/assets/images/real_art_deco_facade_1796390345509.jpg',
-  glassSkyscraper: '/src/assets/images/real_glass_skyscraper_1796390342397.jpg',
-  beachSand: '/src/assets/images/real_beach_sand_1796390344975.jpg',
-  travertinePaving: '/src/assets/images/real_travertine_paving_1796390346045.jpg',
+  sunsetSky: sunsetSkyUrl,
+  asphalt: asphaltUrl,
+  artDecoFacade: artDecoFacadeUrl,
+  glassSkyscraper: glassSkyscraperUrl,
+  beachSand: beachSandUrl,
+  travertinePaving: travertinePavingUrl,
 } as const;
 
 export interface BabylonTextureSet {
